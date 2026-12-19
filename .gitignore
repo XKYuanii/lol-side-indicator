@@ -1,0 +1,29 @@
+# Local user media & third-party/copyrighted assets (NEVER commit)
+assets/
+raw_movs/
+*.webp
+*.gif
+*.mov
+*.mp4
+*.png
+*.jpg
+*.jpeg
+*.ico
+
+# Local runtime state & machine-specific shortcuts
+pos.json
+audit_prev.json
+*.lnk
+*.tmp
+*.log
+
+# Internal helper / scratch scripts not for distribution
+batch_record_3d.py
+copilot_task_prompt.txt
+remaining_44_manifest.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+venv/
