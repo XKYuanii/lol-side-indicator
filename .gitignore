@@ -10,6 +10,12 @@ raw_movs/
 *.jpeg
 *.ico
 
+# Allow original zero-copyright README preview graphics only
+!docs/
+!docs/previews/
+!docs/previews/*.gif
+!docs/previews/*.png
+
 # Local runtime state & machine-specific shortcuts
 pos.json
 pos_lite.json

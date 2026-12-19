@@ -14,6 +14,22 @@
 
 ---
 
+## 效果预览
+
+### 1. 极简纯脚本版（`lite/`）
+
+![极简纯脚本版预览](docs/previews/lite_preview.gif)
+
+### 2. 战桥动画版（支持自定义 120fps 透明动态角色）
+
+![战桥动画版预览](docs/previews/bridge_preview.gif)
+
+未放入自定义素材时的内置默认外观（纯代码绘制，无外部图片）：
+
+![默认海克斯水晶外观](docs/previews/bridge_default.png)
+
+---
+
 ## 共同特性
 
 * **零注入 / 仅本地只读**：仅向本机 `127.0.0.1` 官方客户端 LCU 接口发两个只读 `GET` 请求（`/lol-gameflow/v1/gameflow-phase`、`/lol-champ-select/v1/session`），不改游戏文件、不读游戏内存、不向聊天框发消息。
