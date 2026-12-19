@@ -2,6 +2,8 @@
     [Parameter(Mandatory = $true)]
     [ValidateSet("install", "uninstall")]
     [string]$Action,
+    [ValidateSet("full", "lite")]
+    [string]$Edition = "full",
     [string]$PywPath = "",
     [string]$LolPath = "",
     [switch]$DryRun,
@@ -14,7 +16,13 @@ $TaskName = "LolSideIndicatorOnStart"
 $AuditGuid = "{0cce922b-69ae-11d9-bed3-505054503030}"
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StateFile = Join-Path $AppDir "audit_prev.json"
-$ScriptPath = Join-Path $AppDir "lol_side.pyw"
+if ($Edition -eq "lite") {
+    $WorkDir = Join-Path $AppDir "lite"
+    $ScriptPath = Join-Path $WorkDir "lol_side_lite.pyw"
+} else {
+    $WorkDir = $AppDir
+    $ScriptPath = Join-Path $AppDir "lol_side.pyw"
+}
 $LolUxPath = ""
 
 if ($LolPath -and (Test-Path -LiteralPath $LolPath)) {
@@ -172,7 +180,7 @@ try {
         }
 
         $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $xmlText = Build-TaskXml -UserSid $userSid -PywExe $PywPath -ScriptFile $ScriptPath -WorkDir $AppDir -ProcessPath $LolUxPath
+        $xmlText = Build-TaskXml -UserSid $userSid -PywExe $PywPath -ScriptFile $ScriptPath -WorkDir $WorkDir -ProcessPath $LolUxPath
 
         if ($DryRun) {
             [xml]$parsed = $xmlText

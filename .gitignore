@@ -12,6 +12,7 @@ raw_movs/
 
 # Local runtime state & machine-specific shortcuts
 pos.json
+pos_lite.json
 audit_prev.json
 *.lnk
 *.tmp
