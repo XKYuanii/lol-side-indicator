@@ -101,7 +101,7 @@ def _render_bridge_stage_from_asset(
 
     if is_blue:
         # Lower-left ice-blue deck anchor (centered squarely on the blue bridge end)
-        ped_rx, ped_ry = 0.238, 0.755
+        ped_rx, ped_ry = 0.270, 0.785
         glow_outer = (12, 182, 255, 118)
         glow_inner = (90, 232, 255, 165)
     else:
