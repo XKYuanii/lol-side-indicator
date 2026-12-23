@@ -28,7 +28,7 @@ ANIM_3D_DIR = ASSETS_DIR / "3d"
 CHAMPIE_DIR = ASSETS_DIR / "champies"
 CONFIG_PATH = APP_DIR / "pos.json"
 
-POLL_INTERVAL_CONNECTED = 0.6
+POLL_INTERVAL_CONNECTED = 0.4
 POLL_INTERVAL_IDLE = 2.0
 AUTO_EXIT_MISS_LIMIT = 3       # ~6s after client closes
 AUTO_EXIT_WAIT_TIMEOUT = 900.0 # 15 min if client never starts
@@ -663,6 +663,80 @@ class LCUClient:
             return 0, None
 
 
+# Fallback championId -> Riot English alias (supplemented live via LCU /lol-game-data/assets/v1/champion-summary.json)
+_CHAMPION_ALIAS_FALLBACK: dict[int, str] = {
+    1: "Annie", 2: "Olaf", 4: "TwistedFate", 7: "Leblanc", 11: "MasterYi",
+    15: "Sivir", 17: "Teemo", 19: "Warwick", 20: "Nunu", 21: "MissFortune",
+    22: "Ashe", 25: "Morgana", 30: "Karthus", 31: "Chogath", 36: "DrMundo",
+    37: "Sona", 39: "Irelia", 54: "Malphite", 55: "Katarina", 57: "Maokai",
+    59: "JarvanIV", 62: "MonkeyKing", 63: "Brand", 64: "LeeSin", 67: "Vayne",
+    75: "Nasus", 79: "Gragas", 80: "Pantheon", 81: "Ezreal", 82: "Mordekaiser",
+    84: "Akali", 86: "Garen", 92: "Riven", 99: "Lux", 102: "Shyvana",
+    103: "Ahri", 107: "Rengar", 122: "Darius", 126: "Jayce", 145: "Kaisa",
+    157: "Yasuo", 166: "Akshan", 202: "Jhin", 222: "Jinx", 235: "Senna",
+    236: "Lucian", 245: "Ekko", 254: "Vi", 412: "Thresh", 523: "Aphelios",
+    555: "Pyke", 777: "Yone", 875: "Sett", 887: "Gwen", 901: "Smolder",
+}
+
+_EXTRA_ALIAS_TOKENS: dict[str, list[tuple[str, ...]]] = {
+    "monkeyking": [("wukong",)],
+    "nunu": [("nunu", "willump")],
+    "twistedfate": [("twisted", "fate")],
+    "missfortune": [("miss", "fortune")],
+    "leesin": [("lee", "sin")],
+    "masteryi": [("master", "yi")],
+    "drmundo": [("dr", "mundo"), ("mundo",)],
+    "jarvaniv": [("jarvan", "iv"), ("jarvan",)],
+    "xinzhao": [("xin", "zhao")],
+    "aurelionsol": [("aurelion", "sol")],
+    "tahmkench": [("tahm", "kench")],
+    "chogath": [("cho", "gath")],
+    "kaisa": [("kai", "sa")],
+    "khazix": [("kha", "zix")],
+    "kogmaw": [("kog", "maw")],
+    "reksai": [("rek", "sai")],
+    "velkoz": [("vel", "koz")],
+    "belveth": [("bel", "veth")],
+    "ksante": [("k", "sante")],
+    "leblanc": [("le", "blanc")],
+    "renata": [("renata", "glasc")],
+    "fiddlesticks": [("fiddle", "sticks")],
+}
+
+
+def _alias_to_token_patterns(alias: str) -> list[tuple[str, ...]]:
+    """Build exact word-token patterns for a Riot champion alias (zero substring false positives)."""
+    raw = (alias or "").strip()
+    if not raw:
+        return []
+    joined = re.sub(r"[^a-z0-9]", "", raw.lower())
+    if not joined:
+        return []
+    patterns: list[tuple[str, ...]] = [(joined,)]
+    camel_parts = tuple(p.lower() for p in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|\d+", raw) if p)
+    if len(camel_parts) > 1 and camel_parts not in patterns:
+        patterns.append(camel_parts)
+    for extra in _EXTRA_ALIAS_TOKENS.get(joined, ()):
+        if extra not in patterns:
+            patterns.append(extra)
+    return patterns
+
+
+def _stem_matches_patterns(stem: str, patterns: list[tuple[str, ...]]) -> bool:
+    tokens = tuple(t for t in re.split(r"[^a-z0-9]+", stem.lower()) if t)
+    if not tokens:
+        return False
+    n = len(tokens)
+    for pat in patterns:
+        m = len(pat)
+        if m == 0 or m > n:
+            continue
+        for i in range(n - m + 1):
+            if tokens[i : i + m] == pat:
+                return True
+    return False
+
+
 def extract_session_info(session: object) -> tuple[str | None, int | None]:
     if not isinstance(session, dict):
         return None, None
@@ -673,6 +747,7 @@ def extract_session_info(session: object) -> tuple[str | None, int | None]:
     local_cell_id = session.get("localPlayerCellId")
     team_val = None
     champ_id = None
+    pick_intent = None
     if local_cell_id is not None:
         for member in my_team:
             if isinstance(member, dict) and member.get("cellId") == local_cell_id:
@@ -680,7 +755,28 @@ def extract_session_info(session: object) -> tuple[str | None, int | None]:
                 cid = member.get("championId")
                 if isinstance(cid, int) and cid > 0:
                     champ_id = cid
+                intent = member.get("championPickIntent")
+                if isinstance(intent, int) and intent > 0:
+                    pick_intent = intent
                 break
+        # In Draft/Blind Pick before locking in, check local player's active pick action
+        if champ_id is None:
+            actions = session.get("actions")
+            if isinstance(actions, list):
+                for group in actions:
+                    if not isinstance(group, list):
+                        continue
+                    for act in group:
+                        if (
+                            isinstance(act, dict)
+                            and act.get("actorCellId") == local_cell_id
+                            and act.get("type") == "pick"
+                        ):
+                            cid = act.get("championId")
+                            if isinstance(cid, int) and cid > 0:
+                                champ_id = cid
+        if champ_id is None and pick_intent is not None:
+            champ_id = pick_intent
     if team_val is None:
         first = my_team[0]
         if isinstance(first, dict):
@@ -700,6 +796,20 @@ class HeroAssetLibrary:
     def __init__(self) -> None:
         ANIM_3D_DIR.mkdir(parents=True, exist_ok=True)
         CHAMPIE_DIR.mkdir(parents=True, exist_ok=True)
+        self._alias_lock = threading.Lock()
+        self._champ_aliases: dict[int, str] = dict(_CHAMPION_ALIAS_FALLBACK)
+
+    def update_champion_aliases(self, mapping: dict[int, str]) -> None:
+        if not mapping:
+            return
+        with self._alias_lock:
+            self._champ_aliases.update(mapping)
+
+    def get_champion_alias(self, champion_id: int | None) -> str:
+        if not champion_id or champion_id <= 0:
+            return ""
+        with self._alias_lock:
+            return self._champ_aliases.get(champion_id, "")
 
     def local_3d_anims(self) -> list[Path]:
         files = []
@@ -715,6 +825,23 @@ class HeroAssetLibrary:
             files = [f for f in files if f != exclude]
         return random.choice(files)
 
+    def find_3d_for_champion(self, champion_id: int | None) -> list[Path]:
+        alias = self.get_champion_alias(champion_id)
+        if not alias:
+            return []
+        patterns = _alias_to_token_patterns(alias)
+        if not patterns:
+            return []
+        return [p for p in self.local_3d_anims() if _stem_matches_patterns(p.stem, patterns)]
+
+    def pick_3d_for_champion(self, champion_id: int | None, exclude: Path | None = None) -> Path | None:
+        matches = self.find_3d_for_champion(champion_id)
+        if not matches:
+            return None
+        if exclude and len(matches) > 1:
+            matches = [m for m in matches if m != exclude]
+        return random.choice(matches)
+
     def local_champies(self) -> list[Path]:
         files = []
         for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
@@ -729,7 +856,14 @@ class HeroAssetLibrary:
             files = [f for f in files if f != exclude]
         return random.choice(files)
 
-    def get_champie_for(self, _champion_id: int | None, fallback: Path | None) -> Path | None:
+    def get_champie_for(self, champion_id: int | None, fallback: Path | None) -> Path | None:
+        alias = self.get_champion_alias(champion_id)
+        if alias:
+            patterns = _alias_to_token_patterns(alias)
+            if patterns:
+                matches = [p for p in self.local_champies() if _stem_matches_patterns(p.stem, patterns)]
+                if matches:
+                    return matches[0]
         return fallback
 
 
@@ -832,12 +966,14 @@ class LayeredBadgeApp:
 
         self._poll_state: tuple[str | None, int | None, int] = (None, None, 0)
         self._last_session_token = -1
+        self._last_champ_id: int | None = None
         picked_3d: Path | None = None
         if demo_hero:
             cand = ANIM_3D_DIR / demo_hero
             if cand.exists():
                 picked_3d = cand
-        self._session_3d: Path | None = picked_3d or self.library.pick_random_3d()
+        self._default_3d: Path | None = picked_3d or self.library.pick_random_3d()
+        self._session_3d: Path | None = self._default_3d
         self._session_champie: Path | None = self.library.pick_random_champie()
         self._override_random_only = False
 
@@ -1033,7 +1169,13 @@ class LayeredBadgeApp:
             current = self._session_3d
             if current and current.exists():
                 send_to_recycle_bin(current)
-            self._session_3d = self.library.pick_random_3d()
+            if current == self._default_3d:
+                self._default_3d = self.library.pick_random_3d()
+            if not self.demo_mode and self._last_champ_id:
+                matched = self.library.pick_3d_for_champion(self._last_champ_id)
+                self._session_3d = matched if matched else self._default_3d
+            else:
+                self._session_3d = self.library.pick_random_3d()
             self._rendered_key = None
             if self.demo_mode:
                 self._start_demo()
@@ -1371,8 +1513,19 @@ class LayeredBadgeApp:
         if session_token != self._last_session_token:
             self._last_session_token = session_token
             self._override_random_only = False
-            self._session_3d = self.library.pick_random_3d(exclude=self._session_3d)
+            self._last_champ_id = None
+            self._default_3d = self.library.pick_random_3d(exclude=self._default_3d)
+            self._session_3d = self._default_3d
             self._session_champie = self.library.pick_random_champie(exclude=self._session_champie)
+
+        if champ_id != self._last_champ_id:
+            self._last_champ_id = champ_id
+            self._override_random_only = False
+            if champ_id:
+                matched = self.library.pick_3d_for_champion(champ_id)
+                self._session_3d = matched if matched else self._default_3d
+            else:
+                self._session_3d = self._default_3d
 
         anim_3d = self._session_3d
         champie = (
@@ -1512,9 +1665,11 @@ class LayeredBadgeApp:
         miss_count = 0
         in_champ_select = False
         session_token = 0
+        champ_summary_loaded = False
 
         while self._running:
             if not client.port:
+                champ_summary_loaded = False
                 if not client.connect():
                     in_champ_select = False
                     with self._lock:
@@ -1540,6 +1695,20 @@ class LayeredBadgeApp:
 
             seen_client = True
             miss_count = 0
+
+            if not champ_summary_loaded:
+                sc_sum, summary = client.get_json("/lol-game-data/assets/v1/champion-summary.json")
+                if sc_sum == 200 and isinstance(summary, list):
+                    mapping: dict[int, str] = {}
+                    for item in summary:
+                        if isinstance(item, dict):
+                            cid = item.get("id")
+                            alias = item.get("alias")
+                            if isinstance(cid, int) and cid > 0 and isinstance(alias, str) and alias:
+                                mapping[cid] = alias
+                    if mapping:
+                        self.library.update_champion_aliases(mapping)
+                        champ_summary_loaded = True
 
             code, phase = client.get_json("/lol-gameflow/v1/gameflow-phase")
             if code == 0:
