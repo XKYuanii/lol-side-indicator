@@ -105,8 +105,8 @@ def _render_bridge_stage_from_asset(
         glow_outer = (12, 182, 255, 118)
         glow_inner = (90, 232, 255, 165)
     else:
-        # Upper-right crimson-red deck anchor (pulled forward cleanly onto the red bridge end)
-        ped_rx, ped_ry = 0.795, 0.215
+        # Upper-right crimson-red deck anchor (matched visual exposed bridge length to Blue side)
+        ped_rx, ped_ry = 0.735, 0.270
         glow_outer = (238, 48, 72, 118)
         glow_inner = (255, 114, 128, 165)
 
