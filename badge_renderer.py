@@ -668,6 +668,11 @@ def render_3d_bridge_all_frames_bgra(
     im = Image.open(anim_path)
     im.load()
     interval_s = _interval_from_im(im)
+    n_total = max(1, int(getattr(im, "n_frames", 1) or 1))
+    # Cap decoded BGRA frame buffer (~350MB max) on extreme 1500-3600 frame dances while keeping exact real-time playback speed
+    stride = max(1, (n_total + 999) // 1000)
+    if stride > 1:
+        interval_s *= stride
 
     def _work(fr: Image.Image) -> bytes:
         return _to_premult_bgra(
@@ -680,7 +685,9 @@ def render_3d_bridge_all_frames_bgra(
     inflight: list = []
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for raw_frame in ImageSequence.Iterator(im):
+        for idx, raw_frame in enumerate(ImageSequence.Iterator(im)):
+            if stride > 1 and (idx % stride) != 0:
+                continue
             if cancel_check and cancel_check():
                 for f in inflight:
                     f.cancel()
@@ -717,6 +724,10 @@ def render_3d_bridge_dual_frames_bgra(
     im = Image.open(anim_path)
     im.load()
     interval_s = _interval_from_im(im)
+    n_total = max(1, int(getattr(im, "n_frames", 1) or 1))
+    stride = max(1, (n_total + 799) // 800)
+    if stride > 1:
+        interval_s *= stride
 
     def _work(fr: Image.Image) -> tuple[bytes, bytes]:
         b_img = _compose_single_frame(fr, stage_b, True, *pl_b)
@@ -730,7 +741,9 @@ def render_3d_bridge_dual_frames_bgra(
     inflight: list = []
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for raw_frame in ImageSequence.Iterator(im):
+        for idx, raw_frame in enumerate(ImageSequence.Iterator(im)):
+            if stride > 1 and (idx % stride) != 0:
+                continue
             if cancel_check and cancel_check():
                 for f in inflight:
                     f.cancel()
