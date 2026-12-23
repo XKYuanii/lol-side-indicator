@@ -13,6 +13,15 @@ _METRICS_MEM_CACHE: dict[tuple[str, int, int], dict] = {}
 _SOLID_ALPHA_LUT = [255 if a >= 195 else 0 for a in range(256)]
 _VIS_ALPHA_LUT = [255 if a >= 135 else 0 for a in range(256)]
 _CORE_ALPHA_LUT = [255 if a >= 200 else 0 for a in range(256)]
+# Suppress low-alpha dark charcoal fog (alpha < 120 & max_rgb < 70) that forms dirty grey boxes on light UI
+_SMOKE_ALPHA_KEEP_LUT = [
+    255 if a >= 130 else int(round(255.0 * ((max(0, a - 55) / 75.0) ** 1.6)))
+    for a in range(256)
+]
+_BRIGHT_VFX_KEEP_LUT = [
+    255 if v >= 85 else int(round(255.0 * ((max(0, v - 28) / 57.0) ** 1.3)))
+    for v in range(256)
+]
 
 
 def _lerp_color(c1: tuple[int, ...], c2: tuple[int, ...], t: float) -> tuple[int, ...]:
@@ -91,50 +100,51 @@ def _render_bridge_stage_from_asset(
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
 
     if is_blue:
-        # Lower-left glowing blue rune pedestal center in cropped bridge_blue.png
-        ped_rx, ped_ry = 0.2745, 0.655
-        target_w = int(round(W * 0.67))
-        target_h = int(round(target_w * src.height / src.width))
-        if target_h > int(H * 0.64):
-            target_h = int(round(H * 0.64))
-            target_w = int(round(target_h * src.width / src.height))
-        bx = int(round(W * 0.13))
-        by = int(round(H * 0.97 - target_h))
-        glow_outer = (12, 182, 255, 105)
-        glow_inner = (90, 232, 255, 145)
+        # Lower-left ice-blue deck anchor (centered squarely on the blue bridge end)
+        ped_rx, ped_ry = 0.238, 0.755
+        glow_outer = (12, 182, 255, 118)
+        glow_inner = (90, 232, 255, 165)
     else:
-        # Upper-right glowing crimson rune pedestal center in cropped bridge_red.png
-        ped_rx, ped_ry = 0.7859, 0.215
-        target_h = int(round(H * 0.54))
-        target_w = int(round(target_h * src.width / src.height))
-        if target_w > int(W * 0.68):
-            target_w = int(round(W * 0.68))
-            target_h = int(round(target_w * src.height / src.width))
-        bx = int(round(W * 0.14))
-        by = int(round(H * 0.98 - target_h))
-        glow_outer = (238, 48, 72, 105)
-        glow_inner = (255, 114, 128, 145)
+        # Upper-right crimson-red deck anchor (pulled forward cleanly onto the red bridge end)
+        ped_rx, ped_ry = 0.795, 0.215
+        glow_outer = (238, 48, 72, 118)
+        glow_inner = (255, 114, 128, 165)
 
+    # Identical bridge scale & placement on both Blue and Red sides (100% symmetrical)
+    # Leave generous bottom & side margin so soft drop shadow & pedestal glow never clip window edges
+    target_h = int(round(H * 0.47))
+    target_w = int(round(target_h * src.width / src.height))
+    if target_w > int(W * 0.60):
+        target_w = int(round(W * 0.60))
+        target_h = int(round(target_w * src.height / src.width))
+    bx = int(round((W - target_w) * 0.50))
+    by = int(round(H * 0.91 - target_h))
+
+    bx = max(14, min(bx, W - target_w - 14))
+    by = max(10, min(by, H - target_h - 16))
     bridge = src.resize((max(1, target_w), max(1, target_h)), Image.Resampling.LANCZOS)
     fx = bx + target_w * ped_rx
     fy = by + target_h * ped_ry
 
-    # Soft floating shadow hugging the exact carved rock silhouette
-    sh_alpha = bridge.getchannel("A").point(lambda a: int(a * 0.54))
+    # Soft floating shadow hugging the Freljord stone bridge silhouette (border-feathered to alpha 0)
+    sh_alpha = bridge.getchannel("A").point(lambda a: int(a * 0.44))
     sh_img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     black = Image.new("RGBA", bridge.size, (0, 0, 0, 255))
     black.putalpha(sh_alpha)
-    sh_img.paste(black, (bx, min(H - 1, by + max(3, int(H * 0.025)))))
-    sh_img = sh_img.filter(ImageFilter.GaussianBlur(radius=max(3.0, H * 0.024)))
+    sh_img.paste(black, (bx, min(H - 1, by + max(3, int(H * 0.020)))))
+    sh_img = sh_img.filter(ImageFilter.GaussianBlur(radius=max(3.0, H * 0.020)))
+    edge_mask_stage = _get_edge_mask(W, H, edge_ratio=0.07)
+    sh_img.putalpha(ImageChops.multiply(sh_img.getchannel("A"), edge_mask_stage))
     canvas.alpha_composite(sh_img)
 
-    # Luminous Blue/Red radial aura behind the active rune pedestal for instant side readability
+    # Luminous Blue/Red radial aura behind the active shrine (border-feathered to alpha 0)
     aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ad = ImageDraw.Draw(aura)
-    rx, ry = W * 0.20, H * 0.11
-    ad.ellipse((fx - rx * 1.25, fy - ry * 1.25, fx + rx * 1.25, fy + ry * 1.25), fill=glow_outer)
-    ad.ellipse((fx - rx * 0.78, fy - ry * 0.78, fx + rx * 0.78, fy + ry * 0.78), fill=glow_inner)
-    aura = aura.filter(ImageFilter.GaussianBlur(radius=max(4.0, H * 0.042)))
+    rx, ry = W * 0.145, H * 0.082
+    ad.ellipse((fx - rx * 1.20, fy - ry * 1.20, fx + rx * 1.20, fy + ry * 1.20), fill=glow_outer)
+    ad.ellipse((fx - rx * 0.72, fy - ry * 0.72, fx + rx * 0.72, fy + ry * 0.72), fill=glow_inner)
+    aura = aura.filter(ImageFilter.GaussianBlur(radius=max(3.5, H * 0.032)))
+    aura.putalpha(ImageChops.multiply(aura.getchannel("A"), edge_mask_stage))
     canvas.alpha_composite(aura)
 
     canvas.alpha_composite(bridge, (bx, by))
@@ -299,12 +309,12 @@ def _render_bridge_stage_3d(side: str, width: int, height: int) -> tuple[Image.I
     return stage, (fx / ss, fy / ss)
 
 
-def _get_edge_mask(w: int, h: int) -> Image.Image:
-    key = (w, h)
+def _get_edge_mask(w: int, h: int, edge_ratio: float = 0.16) -> Image.Image:
+    edge = max(12, int(round(min(w, h) * edge_ratio)))
+    key = (w, h, edge)
     cached = _VIGNETTE_MASK_CACHE.get(key)
     if cached is not None:
         return cached
-    edge = max(12, int(min(w, h) * 0.14))
     mask = Image.new("L", (w, h), 255)
     mpx = mask.load()
     for y in range(h):
@@ -326,22 +336,29 @@ def _get_edge_mask(w: int, h: int) -> Image.Image:
 
 
 def _feather_vfx_edges(fr: Image.Image) -> Image.Image:
-    """Fast C-level edge feathering for semi-transparent VFX fog so wide auras never form a hard box."""
+    """Clean low-alpha dark charcoal fog and feather border-touching VFX so no square box ever appears."""
     w, h = fr.size
-    alpha = fr.getchannel("A")
-    # Quick check: only feather if border actually has non-zero alpha
-    if (
-        alpha.getpixel((0, h // 2)) == 0
-        and alpha.getpixel((w // 2, 0)) == 0
-        and alpha.getpixel((w - 1, h // 2)) == 0
-        and alpha.getpixel((w // 2, h - 1)) == 0
-    ):
+    r, g, b, alpha = fr.split()
+    bb = alpha.getbbox()
+    if not bb:
         return fr
-    edge_mask = _get_edge_mask(w, h)
-    # Keep solid core pixels (alpha >= 195) sharp, feather semi-transparent VFX fog cleanly to 0
-    feathered = ImageChops.multiply(alpha, edge_mask)
-    solid_mask = alpha.point(_SOLID_ALPHA_LUT)
-    final_alpha = Image.composite(alpha, feathered, solid_mask)
+    touches_border = bb[0] == 0 or bb[1] == 0 or bb[2] >= w or bb[3] >= h
+    if not touches_border:
+        return fr
+
+    # 1. Remove low-alpha dark charcoal haze (keeps bright orange flames/sparks & solid hero silhouette intact)
+    max_rgb = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    keep_weight = ImageChops.lighter(
+        alpha.point(_SMOKE_ALPHA_KEEP_LUT),
+        max_rgb.point(_BRIGHT_VFX_KEEP_LUT),
+    )
+    cleaned_alpha = ImageChops.multiply(alpha, keep_weight)
+
+    # 2. Smoothstep border feathering on semi-transparent outer VFX so frame borders fade cleanly to 0
+    edge_mask = _get_edge_mask(w, h, edge_ratio=0.18)
+    feathered = ImageChops.multiply(cleaned_alpha, edge_mask)
+    solid_mask = cleaned_alpha.point(_SOLID_ALPHA_LUT)
+    final_alpha = Image.composite(cleaned_alpha, feathered, solid_mask)
     out = fr.copy()
     out.putalpha(final_alpha)
     return out
@@ -593,7 +610,16 @@ def _compose_single_frame(
     cw = min(scaled_w - sx0, composed.width - dx0)
     ch = min(scaled_h - sy0, composed.height - dy0)
     if cw > 0 and ch > 0:
-        composed.alpha_composite(fr_scaled, (dx0, dy0), (sx0, sy0, sx0 + cw, sy0 + ch))
+        if sx0 > 0 or sy0 > 0 or (sx0 + cw) < scaled_w or (sy0 + ch) < scaled_h:
+            # Ensure clipped hero VFX never creates a straight hard edge along the window border
+            sub = fr_scaled.crop((sx0, sy0, sx0 + cw, sy0 + ch))
+            sub_a = sub.getchannel("A")
+            win_edge = _get_edge_mask(cw, ch, edge_ratio=0.12)
+            sub_solid = sub_a.point(_SOLID_ALPHA_LUT)
+            sub.putalpha(Image.composite(sub_a, ImageChops.multiply(sub_a, win_edge), sub_solid))
+            composed.alpha_composite(sub, (dx0, dy0))
+        else:
+            composed.alpha_composite(fr_scaled, (dx0, dy0))
     return composed
 
 
