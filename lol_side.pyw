@@ -737,17 +737,114 @@ def _stem_matches_patterns(stem: str, patterns: list[tuple[str, ...]]) -> bool:
     return False
 
 
-def extract_session_info(session: object) -> tuple[str | None, int | None]:
+# Chinese skinline / skin-title keywords -> English filename token patterns (supports CN client localized skin names)
+_ZH_SKIN_TO_EN_TOKENS: list[tuple[str, tuple[tuple[str, ...], ...]]] = [
+    ("西部魔影", (("high", "noon"),)),
+    ("西部天使", (("high", "noon"),)),
+    ("神王", (("god", "king"),)),
+    ("源计划", (("project",),)),
+    ("光明哨兵", (("sentinel",),)),
+    ("黑夜使者", (("nightbringer",),)),
+    ("黎明使者", (("dawnbringer",),)),
+    ("暗星尊", (("dark", "cosmic"), ("dark", "star"))),
+    ("暗星", (("dark", "star"), ("dark", "cosmic"))),
+    ("神拳", (("god", "fist"),)),
+    ("龙的传人", (("dragon", "fist"),)),
+    ("神龙尊者", (("dragonmancer",),)),
+    ("真龙", (("dragonmancer",),)),
+    ("昼日", (("dragonmancer",),)),
+    ("灵魂莲华", (("spirit", "blossom"),)),
+    ("莲华温泉", (("spirit", "blossom", "springs"), ("spirit", "blossom"))),
+    ("魔女", (("coven",),)),
+    ("屠龙勇士", (("dragonslayer",),)),
+    ("剪纸仙灵", (("mythmaker",),)),
+    ("青花瓷", (("porcelain",),)),
+    ("腥红之月", (("blood", "moon"),)),
+    ("咖啡甜心", (("cafe", "cuties"),)),
+    ("星之吞噬者", (("star", "nemesis"),)),
+    ("星之守护者", (("star", "guardian"),)),
+    ("玉剑传说", (("immortal", "journey"), ("valiant", "sword"))),
+    ("武剑仙", (("valiant", "sword"),)),
+    ("双城之战", (("arcane",),)),
+    ("灵能特工", (("psyops",),)),
+    ("太空律动", (("space", "groove"),)),
+    ("小蜜蜂", (("beemo",), ("bee",))),
+    ("欧米伽小队", (("omega", "squad"),)),
+    ("小恶魔", (("little", "devil"), ("devil",))),
+    ("宇航员", (("astronaut",),)),
+    ("大魔王", (("little", "devil"),)),
+    ("熊猫", (("panda",),)),
+    ("泳池派对", (("pool", "party"),)),
+    ("海克斯科技", (("hextech",),)),
+    ("霸天", (("mecha",),)),
+    ("炼狱", (("infernal",),)),
+    ("地狱", (("infernal",),)),
+    ("单身贵族", (("archduke",),)),
+    ("单身狗", (("space", "groove"),)),
+    ("创世魔神", (("worldbreaker",),)),
+    ("战地机甲", (("battlecast",),)),
+    ("死兆星", (("dark", "star"),)),
+    ("战斗学院", (("battle", "academia"),)),
+    ("福牛守护者", (("lunar", "beast"),)),
+    ("狼神", (("chosen", "of", "the", "wolf"),)),
+    ("北极星", (("winterblessed",),)),
+    ("品酒大师", (("gragas", "esq"), ("esq",))),
+    ("飞车暴走族", (("vandal",),)),
+    ("圣诞老人", (("santa",),)),
+    ("K/DA", (("k", "da"), ("kda",))),
+    ("T1", (("t1",),)),
+    ("企鹅", (("pengu",),)),
+]
+
+
+def _skin_name_to_patterns(skin_name: str, champ_alias: str) -> list[tuple[str, ...]]:
+    """Extract normalized skin-specific English token patterns from either EN or ZH skin names."""
+    patterns: list[tuple[str, ...]] = []
+    if not skin_name:
+        return patterns
+    # 1. Chinese skin-line mappings
+    for zh_key, en_pats in _ZH_SKIN_TO_EN_TOKENS:
+        if zh_key in skin_name:
+            for p in en_pats:
+                if p not in patterns:
+                    patterns.append(p)
+    # 2. English words (minus the champion's own alias tokens)
+    champ_tokens: set[str] = set()
+    for p in _alias_to_token_patterns(champ_alias):
+        champ_tokens.update(p)
+    en_words = [
+        w
+        for w in re.findall(r"[a-z0-9]+", skin_name.lower())
+        if w not in champ_tokens and w not in ("the", "of", "and", "prestige", "edition") and len(w) >= 2
+    ]
+    if en_words:
+        full_pat = tuple(en_words)
+        if full_pat not in patterns:
+            patterns.append(full_pat)
+        if len(en_words) >= 2:
+            # Also allow 2-word prefix (e.g. "high noon", "god king", "space groove")
+            p2 = (en_words[0], en_words[1])
+            if p2 not in patterns:
+                patterns.append(p2)
+        elif len(en_words) == 1 and len(en_words[0]) >= 3:
+            p1 = (en_words[0],)
+            if p1 not in patterns:
+                patterns.append(p1)
+    return patterns
+
+
+def extract_session_info(session: object) -> tuple[str | None, int | None, int | None]:
     if not isinstance(session, dict):
-        return None, None
+        return None, None, None
     my_team = session.get("myTeam")
     if not isinstance(my_team, list) or not my_team:
-        return None, None
+        return None, None, None
 
     local_cell_id = session.get("localPlayerCellId")
     team_val = None
     champ_id = None
     pick_intent = None
+    skin_id = None
     if local_cell_id is not None:
         for member in my_team:
             if isinstance(member, dict) and member.get("cellId") == local_cell_id:
@@ -758,6 +855,9 @@ def extract_session_info(session: object) -> tuple[str | None, int | None]:
                 intent = member.get("championPickIntent")
                 if isinstance(intent, int) and intent > 0:
                     pick_intent = intent
+                sid = member.get("selectedSkinId")
+                if isinstance(sid, int) and sid > 0:
+                    skin_id = sid
                 break
         # In Draft/Blind Pick before locking in, check local player's active pick action
         if champ_id is None:
@@ -787,7 +887,7 @@ def extract_session_info(session: object) -> tuple[str | None, int | None]:
         side = "blue"
     elif team_val in (2, 200):
         side = "red"
-    return side, champ_id
+    return side, champ_id, skin_id
 
 
 class HeroAssetLibrary:
@@ -798,12 +898,43 @@ class HeroAssetLibrary:
         CHAMPIE_DIR.mkdir(parents=True, exist_ok=True)
         self._alias_lock = threading.Lock()
         self._champ_aliases: dict[int, str] = dict(_CHAMPION_ALIAS_FALLBACK)
+        self._skin_names: dict[int, str] = {}
+        self._chroma_to_base_skin: dict[int, int] = {}
+        self._loaded_skin_champs: set[int] = set()
 
     def update_champion_aliases(self, mapping: dict[int, str]) -> None:
         if not mapping:
             return
         with self._alias_lock:
             self._champ_aliases.update(mapping)
+
+    def has_champion_skins_loaded(self, champion_id: int) -> bool:
+        with self._alias_lock:
+            return champion_id in self._loaded_skin_champs
+
+    def update_champion_skins(
+        self,
+        champion_id: int,
+        skin_names: dict[int, str],
+        chroma_map: dict[int, int],
+    ) -> None:
+        with self._alias_lock:
+            self._skin_names.update(skin_names)
+            self._chroma_to_base_skin.update(chroma_map)
+            self._loaded_skin_champs.add(champion_id)
+
+    def resolve_base_skin_id(self, skin_id: int | None) -> int | None:
+        if not skin_id or skin_id <= 0:
+            return None
+        with self._alias_lock:
+            return self._chroma_to_base_skin.get(skin_id, skin_id)
+
+    def get_skin_name(self, skin_id: int | None) -> str:
+        base_sid = self.resolve_base_skin_id(skin_id)
+        if not base_sid:
+            return ""
+        with self._alias_lock:
+            return self._skin_names.get(base_sid, "")
 
     def get_champion_alias(self, champion_id: int | None) -> str:
         if not champion_id or champion_id <= 0:
@@ -834,13 +965,57 @@ class HeroAssetLibrary:
             return []
         return [p for p in self.local_3d_anims() if _stem_matches_patterns(p.stem, patterns)]
 
-    def pick_3d_for_champion(self, champion_id: int | None, exclude: Path | None = None) -> Path | None:
-        matches = self.find_3d_for_champion(champion_id)
-        if not matches:
+    def find_3d_for_skin(self, champion_id: int | None, skin_id: int | None) -> list[Path]:
+        """Find local 3D animations matching the exact selected skin (resolving chromas to parent skin)."""
+        base_sid = self.resolve_base_skin_id(skin_id)
+        if not base_sid or base_sid <= 0:
+            return []
+        # 1. Exact numeric skin ID in filename (e.g., lol_nasus_75011.webp or 75011_space_groove_nasus.webp)
+        sid_str = str(base_sid)
+        all_files = self.local_3d_anims()
+        by_id = [p for p in all_files if _stem_matches_patterns(p.stem, [(sid_str,)])]
+        if by_id:
+            return by_id
+
+        # 2. Match within this champion's files using skin-line / skin-name tokens
+        champ_files = self.find_3d_for_champion(champion_id)
+        if not champ_files:
+            return []
+        # Base skin (skinNum == 0): do NOT force ugly base skin over fancy skins unless no fancy skin exists
+        if base_sid % 1000 == 0:
+            return []
+        skin_name = self.get_skin_name(base_sid)
+        alias = self.get_champion_alias(champion_id)
+        skin_pats = _skin_name_to_patterns(skin_name, alias)
+        if not skin_pats:
+            return []
+        return [p for p in champ_files if _stem_matches_patterns(p.stem, skin_pats)]
+
+    def pick_3d_for_selection(
+        self,
+        champion_id: int | None,
+        skin_id: int | None = None,
+        exclude: Path | None = None,
+    ) -> Path | None:
+        # Tier 1: Exact skin match (including chromas)
+        skin_matches = self.find_3d_for_skin(champion_id, skin_id)
+        if skin_matches:
+            cands = [m for m in skin_matches if m != exclude] if (exclude and len(skin_matches) > 1) else skin_matches
+            return random.choice(cands)
+        # Tier 2: Same-champion match (prefer styled/TFT/skin assets over plain lol_<champ> base if both exist)
+        champ_matches = self.find_3d_for_champion(champion_id)
+        if not champ_matches:
             return None
-        if exclude and len(matches) > 1:
-            matches = [m for m in matches if m != exclude]
-        return random.choice(matches)
+        alias = self.get_champion_alias(champion_id)
+        base_stems = {f"lol_{p[0]}" for p in _alias_to_token_patterns(alias) if len(p) == 1}
+        styled = [m for m in champ_matches if m.stem.lower() not in base_stems]
+        pool = styled if styled else champ_matches
+        if exclude and len(pool) > 1:
+            pool = [m for m in pool if m != exclude]
+        return random.choice(pool)
+
+    def pick_3d_for_champion(self, champion_id: int | None, exclude: Path | None = None) -> Path | None:
+        return self.pick_3d_for_selection(champion_id, None, exclude=exclude)
 
     def local_champies(self) -> list[Path]:
         files = []
@@ -964,9 +1139,10 @@ class LayeredBadgeApp:
         self._should_quit = False
         self._lock = threading.Lock()
 
-        self._poll_state: tuple[str | None, int | None, int] = (None, None, 0)
+        self._poll_state: tuple[str | None, int | None, int | None, int] = (None, None, None, 0)
         self._last_session_token = -1
         self._last_champ_id: int | None = None
+        self._last_skin_id: int | None = None
         picked_3d: Path | None = None
         if demo_hero:
             cand = ANIM_3D_DIR / demo_hero
@@ -1172,7 +1348,7 @@ class LayeredBadgeApp:
             if current == self._default_3d:
                 self._default_3d = self.library.pick_random_3d()
             if not self.demo_mode and self._last_champ_id:
-                matched = self.library.pick_3d_for_champion(self._last_champ_id)
+                matched = self.library.pick_3d_for_selection(self._last_champ_id, self._last_skin_id)
                 self._session_3d = matched if matched else self._default_3d
             else:
                 self._session_3d = self.library.pick_random_3d()
@@ -1488,7 +1664,7 @@ class LayeredBadgeApp:
         self._apply_pending_anim()
         with self._lock:
             should_quit = self._should_quit
-            side, champ_id, session_token = self._poll_state
+            side, champ_id, skin_id, session_token = self._poll_state
 
         if should_quit:
             self._quit_now()
@@ -1514,16 +1690,29 @@ class LayeredBadgeApp:
             self._last_session_token = session_token
             self._override_random_only = False
             self._last_champ_id = None
+            self._last_skin_id = None
             self._default_3d = self.library.pick_random_3d(exclude=self._default_3d)
             self._session_3d = self._default_3d
             self._session_champie = self.library.pick_random_champie(exclude=self._session_champie)
 
-        if champ_id != self._last_champ_id:
+        resolved_skin = self.library.resolve_base_skin_id(skin_id)
+        if champ_id != self._last_champ_id or resolved_skin != self._last_skin_id:
+            prev_champ = self._last_champ_id
             self._last_champ_id = champ_id
+            self._last_skin_id = resolved_skin
             self._override_random_only = False
             if champ_id:
-                matched = self.library.pick_3d_for_champion(champ_id)
-                self._session_3d = matched if matched else self._default_3d
+                if prev_champ == champ_id:
+                    # User switched skin on the same champion: switch immediately if exact skin exists
+                    exact = self.library.find_3d_for_skin(champ_id, resolved_skin)
+                    if exact:
+                        self._session_3d = random.choice(exact)
+                    elif self._session_3d is None or self._session_3d not in self.library.find_3d_for_champion(champ_id):
+                        matched = self.library.pick_3d_for_selection(champ_id, resolved_skin)
+                        self._session_3d = matched if matched else self._default_3d
+                else:
+                    matched = self.library.pick_3d_for_selection(champ_id, resolved_skin)
+                    self._session_3d = matched if matched else self._default_3d
             else:
                 self._session_3d = self._default_3d
 
@@ -1673,7 +1862,7 @@ class LayeredBadgeApp:
                 if not client.connect():
                     in_champ_select = False
                     with self._lock:
-                        self._poll_state = (None, None, session_token)
+                        self._poll_state = (None, None, None, session_token)
                     ux_up = is_ux_running()
                     if ux_up:
                         seen_client = True
@@ -1723,13 +1912,30 @@ class LayeredBadgeApp:
                     in_champ_select = True
                     session_token += 1
                 sc, session = client.get_json("/lol-champ-select/v1/session")
-                side, champ_id = extract_session_info(session) if sc == 200 else (None, None)
+                side, champ_id, skin_id = extract_session_info(session) if sc == 200 else (None, None, None)
+                if champ_id and not self.library.has_champion_skins_loaded(champ_id):
+                    sc_sk, cdata = client.get_json(f"/lol-game-data/assets/v1/champions/{champ_id}.json")
+                    if sc_sk == 200 and isinstance(cdata, dict):
+                        snames: dict[int, str] = {}
+                        cmap: dict[int, int] = {}
+                        for sk in cdata.get("skins") or []:
+                            if not isinstance(sk, dict):
+                                continue
+                            sid = sk.get("id")
+                            sname = sk.get("name")
+                            if isinstance(sid, int) and sid > 0:
+                                if isinstance(sname, str) and sname:
+                                    snames[sid] = sname
+                                for ch in sk.get("chromas") or []:
+                                    if isinstance(ch, dict) and isinstance(ch.get("id"), int):
+                                        cmap[ch["id"]] = sid
+                        self.library.update_champion_skins(champ_id, snames, cmap)
                 with self._lock:
-                    self._poll_state = (side, champ_id, session_token)
+                    self._poll_state = (side, champ_id, skin_id, session_token)
             else:
                 in_champ_select = False
                 with self._lock:
-                    self._poll_state = (None, None, session_token)
+                    self._poll_state = (None, None, None, session_token)
 
             time.sleep(POLL_INTERVAL_CONNECTED)
 
