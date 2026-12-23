@@ -100,8 +100,8 @@ def _render_bridge_stage_from_asset(
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
 
     if is_blue:
-        # Lower-left ice-blue deck anchor (centered squarely on the blue bridge end)
-        ped_rx, ped_ry = 0.270, 0.785
+        # Lower-left ice-blue tip anchor (hero cleanly covers the entire blue shrine end)
+        ped_rx, ped_ry = 0.215, 0.925
         glow_outer = (12, 182, 255, 118)
         glow_inner = (90, 232, 255, 165)
     else:
