@@ -1,8 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
 import math
+import os
 from pathlib import Path
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageSequence
+from typing import Callable
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageSequence
 
 _VIGNETTE_MASK_CACHE: dict[tuple[int, int], Image.Image] = {}
+_STAGE_IMG_CACHE: dict[tuple[str, int, int], tuple[Image.Image, tuple[float, float]]] = {}
+_STAGE_DIR = Path(__file__).resolve().parent / "assets" / "stage"
+_METRICS_MEM_CACHE: dict[tuple[str, int, int], dict] = {}
+_SOLID_ALPHA_LUT = [255 if a >= 195 else 0 for a in range(256)]
+_VIS_ALPHA_LUT = [255 if a >= 135 else 0 for a in range(256)]
+_CORE_ALPHA_LUT = [255 if a >= 200 else 0 for a in range(256)]
 
 
 def _lerp_color(c1: tuple[int, ...], c2: tuple[int, ...], t: float) -> tuple[int, ...]:
@@ -59,17 +69,94 @@ def _draw_diamond(
         draw.line(pts + [pts[0]], fill=outline, width=width, joint="curve")
 
 
+def _render_bridge_stage_from_asset(
+    side: str, width: int, height: int
+) -> tuple[Image.Image, tuple[float, float]] | None:
+    """Render the Howling Abyss diagonal bridge using pre-keyed high-res transparent PNG stage assets."""
+    is_blue = side == "blue"
+    asset_path = _STAGE_DIR / ("bridge_blue.png" if is_blue else "bridge_red.png")
+    if not asset_path.exists():
+        return None
+    cache_key = (side, int(width), int(height))
+    cached = _STAGE_IMG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached[0].copy(), cached[1]
+
+    try:
+        src = Image.open(asset_path).convert("RGBA")
+    except Exception:
+        return None
+
+    W, H = max(80, int(width)), max(60, int(height))
+    canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+
+    if is_blue:
+        # Lower-left glowing blue rune pedestal center in cropped bridge_blue.png
+        ped_rx, ped_ry = 0.2745, 0.655
+        target_w = int(round(W * 0.67))
+        target_h = int(round(target_w * src.height / src.width))
+        if target_h > int(H * 0.64):
+            target_h = int(round(H * 0.64))
+            target_w = int(round(target_h * src.width / src.height))
+        bx = int(round(W * 0.13))
+        by = int(round(H * 0.97 - target_h))
+        glow_outer = (12, 182, 255, 105)
+        glow_inner = (90, 232, 255, 145)
+    else:
+        # Upper-right glowing crimson rune pedestal center in cropped bridge_red.png
+        ped_rx, ped_ry = 0.7859, 0.215
+        target_h = int(round(H * 0.54))
+        target_w = int(round(target_h * src.width / src.height))
+        if target_w > int(W * 0.68):
+            target_w = int(round(W * 0.68))
+            target_h = int(round(target_w * src.height / src.width))
+        bx = int(round(W * 0.14))
+        by = int(round(H * 0.98 - target_h))
+        glow_outer = (238, 48, 72, 105)
+        glow_inner = (255, 114, 128, 145)
+
+    bridge = src.resize((max(1, target_w), max(1, target_h)), Image.Resampling.LANCZOS)
+    fx = bx + target_w * ped_rx
+    fy = by + target_h * ped_ry
+
+    # Soft floating shadow hugging the exact carved rock silhouette
+    sh_alpha = bridge.getchannel("A").point(lambda a: int(a * 0.54))
+    sh_img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    black = Image.new("RGBA", bridge.size, (0, 0, 0, 255))
+    black.putalpha(sh_alpha)
+    sh_img.paste(black, (bx, min(H - 1, by + max(3, int(H * 0.025)))))
+    sh_img = sh_img.filter(ImageFilter.GaussianBlur(radius=max(3.0, H * 0.024)))
+    canvas.alpha_composite(sh_img)
+
+    # Luminous Blue/Red radial aura behind the active rune pedestal for instant side readability
+    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aura)
+    rx, ry = W * 0.20, H * 0.11
+    ad.ellipse((fx - rx * 1.25, fy - ry * 1.25, fx + rx * 1.25, fy + ry * 1.25), fill=glow_outer)
+    ad.ellipse((fx - rx * 0.78, fy - ry * 0.78, fx + rx * 0.78, fy + ry * 0.78), fill=glow_inner)
+    aura = aura.filter(ImageFilter.GaussianBlur(radius=max(4.0, H * 0.042)))
+    canvas.alpha_composite(aura)
+
+    canvas.alpha_composite(bridge, (bx, by))
+    _STAGE_IMG_CACHE[cache_key] = (canvas, (fx, fy))
+    return canvas.copy(), (fx, fy)
+
+
 def _render_bridge_stage_3d(side: str, width: int, height: int) -> tuple[Image.Image, tuple[float, float]]:
     """Render the Howling Abyss diagonal mini-bridge with an isometric glowing rune pedestal
     for a standing 3D hero. Returns (stage_rgba, hero_foot_center_xy).
     """
+    asset_stage = _render_bridge_stage_from_asset(side, width, height)
+    if asset_stage is not None:
+        return asset_stage
+
     ss = 4
     W, H = max(80, int(width) * ss), max(60, int(height) * ss)
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
 
-    # Diagonal bridge endpoints (generous headroom & side margins so jumping heroes never clip!)
-    p_blue = (W * 0.30, H * 0.82)
-    p_red = (W * 0.72, H * 0.57)
+    # Diagonal bridge endpoints (generous headroom for both blue & red standing 3D heroes)
+    p_blue = (W * 0.29, H * 0.84)
+    p_red = (W * 0.72, H * 0.62)
     p_mid = ((p_blue[0] + p_red[0]) * 0.5, (p_blue[1] + p_red[1]) * 0.5)
 
     is_blue = side == "blue"
@@ -243,16 +330,402 @@ def _feather_vfx_edges(fr: Image.Image) -> Image.Image:
     w, h = fr.size
     alpha = fr.getchannel("A")
     # Quick check: only feather if border actually has non-zero alpha
-    if alpha.getpixel((0, h // 2)) == 0 and alpha.getpixel((w // 2, 0)) == 0 and alpha.getpixel((w - 1, h // 2)) == 0 and alpha.getpixel((w // 2, h - 1)) == 0:
+    if (
+        alpha.getpixel((0, h // 2)) == 0
+        and alpha.getpixel((w // 2, 0)) == 0
+        and alpha.getpixel((w - 1, h // 2)) == 0
+        and alpha.getpixel((w // 2, h - 1)) == 0
+    ):
         return fr
     edge_mask = _get_edge_mask(w, h)
     # Keep solid core pixels (alpha >= 195) sharp, feather semi-transparent VFX fog cleanly to 0
     feathered = ImageChops.multiply(alpha, edge_mask)
-    solid_mask = alpha.point(lambda a: 255 if a >= 195 else 0)
+    solid_mask = alpha.point(_SOLID_ALPHA_LUT)
     final_alpha = Image.composite(alpha, feathered, solid_mask)
     out = fr.copy()
     out.putalpha(final_alpha)
     return out
+
+
+def _interval_from_im(im: Image.Image) -> float:
+    raw_ms = int(im.info.get("duration", 17) or 17)
+    if 15 <= raw_ms <= 18:
+        return 1.0 / 60.0
+    if 7 <= raw_ms <= 9:
+        return 1.0 / 120.0
+    return max(1.0 / 120.0, min(0.12, raw_ms / 1000.0))
+
+
+def _metrics_from_frames(frames_iter, fw0: int, fh0: int, n_frames: int, interval_s: float) -> dict:
+    step = max(1, n_frames // 48)
+    ux0, uy0, ux1, uy1 = fw0, fh0, 0, 0
+    bx0, by0, bx1, by1 = fw0, fh0, 0, 0
+    foot_ys: list[int] = []
+    for idx, fr in enumerate(frames_iter):
+        if idx % step != 0:
+            continue
+        alpha_ch = fr.getchannel("A")
+        vis_bb = alpha_ch.point(_VIS_ALPHA_LUT).getbbox()
+        if vis_bb:
+            ux0 = min(ux0, vis_bb[0])
+            uy0 = min(uy0, vis_bb[1])
+            ux1 = max(ux1, vis_bb[2])
+            uy1 = max(uy1, vis_bb[3])
+        core_bb = alpha_ch.point(_CORE_ALPHA_LUT).getbbox()
+        if core_bb:
+            bx0 = min(bx0, core_bb[0])
+            by0 = min(by0, core_bb[1])
+            bx1 = max(bx1, core_bb[2])
+            by1 = max(by1, core_bb[3])
+            foot_ys.append(core_bb[3])
+
+    if ux1 <= ux0 or uy1 <= uy0:
+        ux0, uy0, ux1, uy1 = 0, 0, fw0, fh0
+    if bx1 <= bx0 or by1 <= by0:
+        bx0, by0, bx1, by1 = ux0, uy0, ux1, uy1
+    foot_ys.sort()
+    median_foot_y = foot_ys[len(foot_ys) // 2] if foot_ys else by1
+    return {
+        "fw": fw0,
+        "fh": fh0,
+        "ux0": ux0,
+        "uy0": uy0,
+        "ux1": ux1,
+        "uy1": uy1,
+        "bx0": bx0,
+        "by0": by0,
+        "bx1": bx1,
+        "by1": by1,
+        "foot_y": median_foot_y,
+        "interval_s": interval_s,
+    }
+
+
+def _load_metrics_cache_file(cache_path: Path) -> dict:
+    try:
+        if cache_path.exists():
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_metrics_cache_file(cache_path: Path, data: dict) -> None:
+    try:
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(cache_path)
+    except Exception:
+        pass
+
+
+def get_cached_3d_metrics(anim_path: Path) -> dict | None:
+    try:
+        st = anim_path.stat()
+    except OSError:
+        return None
+    mkey = (str(anim_path.resolve()), st.st_size, st.st_mtime_ns)
+    if mkey in _METRICS_MEM_CACHE:
+        return _METRICS_MEM_CACHE[mkey]
+    cache_path = anim_path.parent / ".metrics_cache.json"
+    disk = _load_metrics_cache_file(cache_path)
+    entry = disk.get(anim_path.name)
+    if (
+        isinstance(entry, dict)
+        and entry.get("size") == st.st_size
+        and entry.get("mtime_ns") == st.st_mtime_ns
+        and "fw" in entry
+    ):
+        _METRICS_MEM_CACHE[mkey] = entry
+        return entry
+    return None
+
+
+def store_3d_metrics(anim_path: Path, metrics: dict) -> None:
+    try:
+        st = anim_path.stat()
+    except OSError:
+        return
+    entry = dict(metrics)
+    entry["size"] = st.st_size
+    entry["mtime_ns"] = st.st_mtime_ns
+    mkey = (str(anim_path.resolve()), st.st_size, st.st_mtime_ns)
+    _METRICS_MEM_CACHE[mkey] = entry
+    cache_path = anim_path.parent / ".metrics_cache.json"
+    disk = _load_metrics_cache_file(cache_path)
+    disk[anim_path.name] = entry
+    _save_metrics_cache_file(cache_path, disk)
+
+
+def compute_3d_metrics_for_file(anim_path: Path) -> dict:
+    cached = get_cached_3d_metrics(anim_path)
+    if cached is not None:
+        return cached
+    im = Image.open(anim_path)
+    im.load()
+    interval_s = _interval_from_im(im)
+    n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+    fw0, fh0 = im.size
+    step = max(1, n_frames // 48)
+    ux0, uy0, ux1, uy1 = fw0, fh0, 0, 0
+    bx0, by0, bx1, by1 = fw0, fh0, 0, 0
+    foot_ys: list[int] = []
+    for idx, raw_frame in enumerate(ImageSequence.Iterator(im)):
+        if idx % step != 0:
+            continue
+        fr = _feather_vfx_edges(raw_frame.convert("RGBA"))
+        alpha_ch = fr.getchannel("A")
+        vis_bb = alpha_ch.point(_VIS_ALPHA_LUT).getbbox()
+        if vis_bb:
+            ux0 = min(ux0, vis_bb[0])
+            uy0 = min(uy0, vis_bb[1])
+            ux1 = max(ux1, vis_bb[2])
+            uy1 = max(uy1, vis_bb[3])
+        core_bb = alpha_ch.point(_CORE_ALPHA_LUT).getbbox()
+        if core_bb:
+            bx0 = min(bx0, core_bb[0])
+            by0 = min(by0, core_bb[1])
+            bx1 = max(bx1, core_bb[2])
+            by1 = max(by1, core_bb[3])
+            foot_ys.append(core_bb[3])
+    if ux1 <= ux0 or uy1 <= uy0:
+        ux0, uy0, ux1, uy1 = 0, 0, fw0, fh0
+    if bx1 <= bx0 or by1 <= by0:
+        bx0, by0, bx1, by1 = ux0, uy0, ux1, uy1
+    foot_ys.sort()
+    median_foot_y = foot_ys[len(foot_ys) // 2] if foot_ys else by1
+    metrics = {
+        "fw": fw0,
+        "fh": fh0,
+        "ux0": ux0,
+        "uy0": uy0,
+        "ux1": ux1,
+        "uy1": uy1,
+        "bx0": bx0,
+        "by0": by0,
+        "bx1": bx1,
+        "by1": by1,
+        "foot_y": median_foot_y,
+        "interval_s": interval_s,
+    }
+    store_3d_metrics(anim_path, metrics)
+    return metrics
+
+
+def _compute_placement(
+    metrics: dict,
+    is_blue: bool,
+    foot_x: float,
+    foot_y: float,
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int, bool]:
+    fw0 = int(metrics["fw"])
+    fh0 = int(metrics["fh"])
+    ux0, uy0, ux1, uy1 = int(metrics["ux0"]), int(metrics["uy0"]), int(metrics["ux1"]), int(metrics["uy1"])
+    bx0, by0, bx1, by1 = int(metrics["bx0"]), int(metrics["by0"]), int(metrics["bx1"]), int(metrics["by1"])
+    median_foot_y = int(metrics["foot_y"])
+
+    if not is_blue:
+        ux0, ux1 = fw0 - ux1, fw0 - ux0
+        bx0, bx1 = fw0 - bx1, fw0 - bx0
+
+    anchor_x = foot_x
+    anchor_y = foot_y + height * 0.045
+    body_cx = (bx0 + bx1) * 0.5
+    body_h = max(1.0, float(by1 - by0))
+
+    reach_up = max(1.0, float(median_foot_y - uy0))
+    reach_down = max(1.0, float(uy1 - median_foot_y))
+    reach_left = max(1.0, float(body_cx - ux0))
+    reach_right = max(1.0, float(ux1 - body_cx))
+
+    margin = 3.0
+    avail_up = max(20.0, anchor_y - margin)
+    avail_down = max(8.0, height - anchor_y - margin)
+    avail_left = max(20.0, anchor_x - margin)
+    avail_right = max(20.0, width - anchor_x - margin)
+
+    desired_scale = (height * 0.62) / body_h
+    scale_factor = min(
+        desired_scale,
+        avail_up / reach_up,
+        avail_down / reach_down,
+        avail_left / reach_left,
+        avail_right / reach_right,
+    )
+
+    scaled_w = max(1, int(round(fw0 * scale_factor)))
+    scaled_h = max(1, int(round(fh0 * scale_factor)))
+    px = int(round(anchor_x - body_cx * scale_factor))
+    py = int(round(anchor_y - median_foot_y * scale_factor))
+    return scaled_w, scaled_h, px, py, scale_factor > 1.08
+
+
+def _compose_single_frame(
+    fr_rgba: Image.Image,
+    stage: Image.Image,
+    is_blue: bool,
+    scaled_w: int,
+    scaled_h: int,
+    px: int,
+    py: int,
+    need_sharpen: bool,
+) -> Image.Image:
+    fr_scaled = fr_rgba.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
+    fr_scaled = _feather_vfx_edges(fr_scaled)
+    if not is_blue:
+        fr_scaled = ImageOps.mirror(fr_scaled)
+    if need_sharpen:
+        r, g, b, a = fr_scaled.split()
+        rgb_sharp = Image.merge("RGB", (r, g, b)).filter(
+            ImageFilter.UnsharpMask(radius=0.9, percent=115, threshold=2)
+        )
+        sr, sg, sb = rgb_sharp.split()
+        fr_scaled = Image.merge("RGBA", (sr, sg, sb, a))
+    composed = stage.copy()
+    sx0 = max(0, -px)
+    sy0 = max(0, -py)
+    dx0 = max(0, px)
+    dy0 = max(0, py)
+    cw = min(scaled_w - sx0, composed.width - dx0)
+    ch = min(scaled_h - sy0, composed.height - dy0)
+    if cw > 0 and ch > 0:
+        composed.alpha_composite(fr_scaled, (dx0, dy0), (sx0, sy0, sx0 + cw, sy0 + ch))
+    return composed
+
+
+def _to_premult_bgra(img: Image.Image) -> bytes:
+    return img.convert("RGBa").tobytes("raw", "BGRa")
+
+
+def render_3d_bridge_first_frame_bgra(
+    side: str,
+    anim_path: Path,
+    width: int,
+    height: int,
+) -> tuple[bytes, float]:
+    """Fast first-frame preview (<120ms) for instant side display while full animation streams in."""
+    stage, (foot_x, foot_y) = _render_bridge_stage_3d(side, width, height)
+    is_blue = side == "blue"
+    im = Image.open(anim_path)
+    im.load()
+    interval_s = _interval_from_im(im)
+    fr0 = im.convert("RGBA")
+    metrics = get_cached_3d_metrics(anim_path)
+    if metrics is None:
+        metrics = _metrics_from_frames([_feather_vfx_edges(fr0)], fr0.width, fr0.height, 1, interval_s)
+    scaled_w, scaled_h, px, py, need_sharpen = _compute_placement(metrics, is_blue, foot_x, foot_y, width, height)
+    composed = _compose_single_frame(fr0, stage, is_blue, scaled_w, scaled_h, px, py, need_sharpen)
+    return _to_premult_bgra(composed), interval_s
+
+
+def render_3d_bridge_all_frames_bgra(
+    side: str,
+    anim_path: Path,
+    width: int,
+    height: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[bytes], float] | None:
+    """Stream-decode and multithread-composite all frames directly to premultiplied BGRA bytes
+    with bounded in-flight memory (no full 440x440 raw_frames list held in RAM).
+    """
+    metrics = compute_3d_metrics_for_file(anim_path)
+    if cancel_check and cancel_check():
+        return None
+    stage, (foot_x, foot_y) = _render_bridge_stage_3d(side, width, height)
+    is_blue = side == "blue"
+    scaled_w, scaled_h, px, py, need_sharpen = _compute_placement(metrics, is_blue, foot_x, foot_y, width, height)
+
+    im = Image.open(anim_path)
+    im.load()
+    interval_s = _interval_from_im(im)
+
+    def _work(fr: Image.Image) -> bytes:
+        return _to_premult_bgra(
+            _compose_single_frame(fr, stage, is_blue, scaled_w, scaled_h, px, py, need_sharpen)
+        )
+
+    workers = max(2, min(4, os.cpu_count() or 2))
+    max_inflight = workers * 3
+    frames_bgra: list[bytes] = []
+    inflight: list = []
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for raw_frame in ImageSequence.Iterator(im):
+            if cancel_check and cancel_check():
+                for f in inflight:
+                    f.cancel()
+                return None
+            fr_rgba = raw_frame.convert("RGBA")
+            inflight.append(pool.submit(_work, fr_rgba))
+            if len(inflight) >= max_inflight:
+                frames_bgra.append(inflight.pop(0).result())
+        for fut in inflight:
+            if cancel_check and cancel_check():
+                return None
+            frames_bgra.append(fut.result())
+
+    if not frames_bgra:
+        frames_bgra.append(_to_premult_bgra(stage))
+    return frames_bgra, interval_s
+
+
+def render_3d_bridge_dual_frames_bgra(
+    anim_path: Path,
+    width: int,
+    height: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[bytes], list[bytes], float] | None:
+    """Single-decode dual-side (Blue + Red) streaming builder for preview mode."""
+    metrics = compute_3d_metrics_for_file(anim_path)
+    if cancel_check and cancel_check():
+        return None
+    stage_b, (fx_b, fy_b) = _render_bridge_stage_3d("blue", width, height)
+    stage_r, (fx_r, fy_r) = _render_bridge_stage_3d("red", width, height)
+    pl_b = _compute_placement(metrics, True, fx_b, fy_b, width, height)
+    pl_r = _compute_placement(metrics, False, fx_r, fy_r, width, height)
+
+    im = Image.open(anim_path)
+    im.load()
+    interval_s = _interval_from_im(im)
+
+    def _work(fr: Image.Image) -> tuple[bytes, bytes]:
+        b_img = _compose_single_frame(fr, stage_b, True, *pl_b)
+        r_img = _compose_single_frame(fr, stage_r, False, *pl_r)
+        return _to_premult_bgra(b_img), _to_premult_bgra(r_img)
+
+    workers = max(2, min(4, os.cpu_count() or 2))
+    max_inflight = workers * 3
+    blue_bgra: list[bytes] = []
+    red_bgra: list[bytes] = []
+    inflight: list = []
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for raw_frame in ImageSequence.Iterator(im):
+            if cancel_check and cancel_check():
+                for f in inflight:
+                    f.cancel()
+                return None
+            fr_rgba = raw_frame.convert("RGBA")
+            inflight.append(pool.submit(_work, fr_rgba))
+            if len(inflight) >= max_inflight:
+                b, r = inflight.pop(0).result()
+                blue_bgra.append(b)
+                red_bgra.append(r)
+        for fut in inflight:
+            if cancel_check and cancel_check():
+                return None
+            b, r = fut.result()
+            blue_bgra.append(b)
+            red_bgra.append(r)
+
+    if not blue_bgra:
+        blue_bgra.append(_to_premult_bgra(stage_b))
+        red_bgra.append(_to_premult_bgra(stage_r))
+    return blue_bgra, red_bgra, interval_s
 
 
 def render_3d_bridge_frames(
@@ -267,108 +740,24 @@ def render_3d_bridge_frames(
     Red side: hero stands on top-right pedestal (horizontally mirrored, facing bottom-left).
     Returns (rgba_frames, frame_interval_seconds).
     """
+    metrics = compute_3d_metrics_for_file(anim_path)
     stage, (foot_x, foot_y) = _render_bridge_stage_3d(side, width, height)
     is_blue = side == "blue"
+    scaled_w, scaled_h, px, py, need_sharpen = _compute_placement(metrics, is_blue, foot_x, foot_y, width, height)
 
     im = Image.open(anim_path)
     im.load()
-    raw_ms = int(im.info.get("duration", 17) or 17)
-    if 15 <= raw_ms <= 18:
-        interval_s = 1.0 / 60.0
-    elif 7 <= raw_ms <= 9:
-        interval_s = 1.0 / 120.0
-    else:
-        interval_s = max(1.0 / 120.0, min(0.12, raw_ms / 1000.0))
-
-    # Load all frames first so we can auto-measure exact opaque body bounds & foot baseline
-    raw_frames: list[Image.Image] = []
-    for raw_frame in ImageSequence.Iterator(im):
-        fr = _feather_vfx_edges(raw_frame.convert("RGBA"))
-        if not is_blue:
-            # Mirror horizontally on Red side so hero faces down-left along the bridge
-            fr = ImageOps.mirror(fr)
-        raw_frames.append(fr)
-
-    if not raw_frames:
-        return [stage], interval_s
-
-    fw0, fh0 = raw_frames[0].size
-    # Sample densely across the full motion cycle to guarantee ZERO clipping even at jump apex
-    step = max(1, len(raw_frames) // 48)
-    ux0, uy0, ux1, uy1 = fw0, fh0, 0, 0   # full visible union (ears/stars/weapons, alpha >= 48)
-    bx0, by0, bx1, by1 = fw0, fh0, 0, 0   # solid core body (alpha >= 200)
-    foot_ys: list[int] = []
-    for fr in raw_frames[::step]:
-        alpha_ch = fr.getchannel("A")
-        vis_bb = alpha_ch.point(lambda a: 255 if a >= 48 else 0).getbbox()
-        if vis_bb:
-            ux0 = min(ux0, vis_bb[0])
-            uy0 = min(uy0, vis_bb[1])
-            ux1 = max(ux1, vis_bb[2])
-            uy1 = max(uy1, vis_bb[3])
-        core_bb = alpha_ch.point(lambda a: 255 if a >= 200 else 0).getbbox()
-        if core_bb:
-            bx0 = min(bx0, core_bb[0])
-            by0 = min(by0, core_bb[1])
-            bx1 = max(bx1, core_bb[2])
-            by1 = max(by1, core_bb[3])
-            foot_ys.append(core_bb[3])
-
-    if ux1 <= ux0 or uy1 <= uy0:
-        ux0, uy0, ux1, uy1 = 0, 0, fw0, fh0
-    if bx1 <= bx0 or by1 <= by0:
-        bx0, by0, bx1, by1 = ux0, uy0, ux1, uy1
-    foot_ys.sort()
-    median_foot_y = foot_ys[len(foot_ys) // 2] if foot_ys else by1
-
-    # Anchor point inside the glowing oval pedestal
-    anchor_x = foot_x
-    anchor_y = foot_y + height * 0.045
-    body_cx = (bx0 + bx1) * 0.5
-    body_h = max(1.0, float(by1 - by0))
-
-    # Distances from (body_cx, median_foot_y) to all 4 extremes of full animation union
-    reach_up = max(1.0, float(median_foot_y - uy0))
-    reach_down = max(1.0, float(uy1 - median_foot_y))
-    reach_left = max(1.0, float(body_cx - ux0))
-    reach_right = max(1.0, float(ux1 - body_cx))
-
-    margin = 3.0
-    avail_up = max(16.0, anchor_y - margin)
-    avail_down = max(8.0, height - anchor_y - margin)
-    avail_left = max(16.0, anchor_x - margin)
-    avail_right = max(16.0, width - anchor_x - margin)
-
-    # Ideal body height (~48% of badge) clamped strictly so NO frame ever clips any edge
-    desired_scale = (height * 0.48) / body_h
-    scale_factor = min(
-        desired_scale,
-        avail_up / reach_up,
-        avail_down / reach_down,
-        avail_left / reach_left,
-        avail_right / reach_right,
-    )
-
-    scaled_w = max(1, int(round(fw0 * scale_factor)))
-    scaled_h = max(1, int(round(fh0 * scale_factor)))
-    px = int(round(anchor_x - body_cx * scale_factor))
-    py = int(round(anchor_y - median_foot_y * scale_factor))
+    interval_s = _interval_from_im(im)
 
     frames: list[Image.Image] = []
-    for fr in raw_frames:
-        fr_scaled = fr.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
-        composed = stage.copy()
-        # Safe alpha_composite supporting slight negative/overflow offsets via crop
-        sx0 = max(0, -px)
-        sy0 = max(0, -py)
-        dx0 = max(0, px)
-        dy0 = max(0, py)
-        cw = min(scaled_w - sx0, composed.width - dx0)
-        ch = min(scaled_h - sy0, composed.height - dy0)
-        if cw > 0 and ch > 0:
-            composed.alpha_composite(fr_scaled, (dx0, dy0), (sx0, sy0, sx0 + cw, sy0 + ch))
-        frames.append(composed)
+    for raw_frame in ImageSequence.Iterator(im):
+        fr_rgba = raw_frame.convert("RGBA")
+        frames.append(
+            _compose_single_frame(fr_rgba, stage, is_blue, scaled_w, scaled_h, px, py, need_sharpen)
+        )
 
+    if not frames:
+        return [stage], interval_s
     return frames, interval_s
 
 
@@ -550,3 +939,141 @@ def render_bridge_badge(
 
     canvas.alpha_composite(medallion, (int(round(hx - diam / 2.0)), int(round(hy - diam / 2.0))))
     return canvas.resize((int(width), int(height)), Image.Resampling.LANCZOS)
+
+
+def _load_ui_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for cand in (
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhl.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ):
+        if Path(cand).exists():
+            try:
+                return ImageFont.truetype(cand, size_px)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def render_hextech_menu_states(
+    entries: list[tuple[int, str, bool]],
+) -> tuple[int, int, list[tuple[int, int, int, int, int]], dict[int, bytes]]:
+    """Render a sleek Hextech dark-obsidian & antique-gold floating context menu at 2x SS.
+
+    entries: list of (cmd_id, label, is_danger). Use cmd_id == 0 for a subtle gold separator.
+    Returns (width, height, hit_rects[(x0, y0, x1, y1, cmd_id)], bgra_by_hover_cmd_id).
+    hover_cmd_id == -1 is the resting state.
+    """
+    ss = 2
+    pad_outer = 10   # space for soft floating shadow
+    card_w = 148
+    pad_x = 8
+    pad_y = 7
+    row_h = 30
+    sep_h = 9
+    radius = 8
+
+    # Compute layout in logical pixels
+    cur_y = pad_outer + pad_y
+    layout: list[tuple[int, str, bool, int, int]] = []
+    hit_rects: list[tuple[int, int, int, int, int]] = []
+    for cmd_id, label, is_danger in entries:
+        if cmd_id == 0:
+            layout.append((0, "", False, cur_y, cur_y + sep_h))
+            cur_y += sep_h
+        else:
+            y0, y1 = cur_y, cur_y + row_h
+            layout.append((cmd_id, label, is_danger, y0, y1))
+            hit_rects.append((pad_outer + pad_x, y0, pad_outer + card_w - pad_x, y1, cmd_id))
+            cur_y += row_h
+    card_h = (cur_y - pad_outer) + pad_y
+    total_w = card_w + pad_outer * 2
+    total_h = card_h + pad_outer * 2
+
+    W, H = total_w * ss, total_h * ss
+    po = pad_outer * ss
+    cw, ch = card_w * ss, card_h * ss
+    rad = radius * ss
+
+    # Pre-render static dark-obsidian glass card + drop shadow + Hextech gold frame
+    base = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh)
+    sd.rounded_rectangle(
+        (po, po + 2 * ss, po + cw, po + ch + 2 * ss),
+        radius=rad,
+        fill=(0, 0, 0, 155),
+    )
+    sh = sh.filter(ImageFilter.GaussianBlur(radius=5 * ss))
+    base.alpha_composite(sh)
+
+    cd = ImageDraw.Draw(base)
+    cd.rounded_rectangle(
+        (po, po, po + cw, po + ch),
+        radius=rad,
+        fill=(11, 18, 29, 236),
+        outline=(200, 170, 110, 195),
+        width=max(2, ss),
+    )
+    # Subtle inner bevel highlight line
+    cd.rounded_rectangle(
+        (po + ss, po + ss, po + cw - ss, po + ch - ss),
+        radius=max(2, rad - ss),
+        outline=(240, 224, 180, 38),
+        width=1,
+    )
+
+    font = _load_ui_font(13 * ss)
+
+    def _build_state(hover_cmd: int) -> bytes:
+        img = base.copy()
+        d = ImageDraw.Draw(img)
+        for cmd_id, label, is_danger, y0, y1 in layout:
+            if cmd_id == 0:
+                sy = int((y0 + y1) * 0.5 * ss)
+                d.line(
+                    [(po + 12 * ss, sy), (po + cw - 12 * ss, sy)],
+                    fill=(200, 170, 110, 58),
+                    width=max(1, ss // 2),
+                )
+                continue
+
+            rx0 = (pad_outer + pad_x) * ss
+            ry0 = y0 * ss
+            rx1 = (pad_outer + card_w - pad_x) * ss
+            ry1 = y1 * ss
+            is_hov = cmd_id == hover_cmd
+
+            if is_hov:
+                if is_danger:
+                    fill_col = (155, 36, 52, 130)
+                    rim_col = (255, 110, 126, 175)
+                    txt_col = (255, 226, 230, 255)
+                else:
+                    fill_col = (200, 170, 110, 56)
+                    rim_col = (218, 188, 128, 155)
+                    txt_col = (248, 240, 218, 255)
+                d.rounded_rectangle(
+                    (rx0, ry0 + ss, rx1, ry1 - ss),
+                    radius=5 * ss,
+                    fill=fill_col,
+                    outline=rim_col,
+                    width=max(1, ss // 2),
+                )
+            else:
+                txt_col = (232, 148, 156, 240) if is_danger else (216, 212, 198, 245)
+
+            bbox = d.textbbox((0, 0), label, font=font)
+            th = bbox[3] - bbox[1]
+            tx = rx0 + 12 * ss
+            ty = ry0 + ((ry1 - ry0) - th) // 2 - bbox[1]
+            d.text((tx, ty), label, font=font, fill=txt_col)
+
+        down = img.resize((total_w, total_h), Image.Resampling.LANCZOS)
+        return _to_premult_bgra(down)
+
+    states: dict[int, bytes] = {-1: _build_state(-1)}
+    for _, _, _, _, cmd_id in hit_rects:
+        states[cmd_id] = _build_state(cmd_id)
+    return total_w, total_h, hit_rects, states

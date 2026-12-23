@@ -14,7 +14,13 @@ import urllib.request
 from pathlib import Path
 from PIL import Image
 
-from badge_renderer import render_3d_bridge_frames, render_bridge_badge
+from badge_renderer import (
+    render_3d_bridge_all_frames_bgra,
+    render_3d_bridge_dual_frames_bgra,
+    render_3d_bridge_first_frame_bgra,
+    render_bridge_badge,
+    render_hextech_menu_states,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = APP_DIR / "assets"
@@ -47,7 +53,19 @@ WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_MOUSEMOVE = 0x0200
 WM_RBUTTONUP = 0x0205
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSELEAVE = 0x02A3
 WM_SETCURSOR = 0x0020
+
+TME_LEAVE = 0x00000002
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
+VK_ESCAPE = 0x1B
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
@@ -70,8 +88,14 @@ IDC_HAND = 32649
 
 MENU_RANDOM_HERO = 1001
 MENU_DELETE_HERO = 1004
+MENU_SIZE_UP = 1005
+MENU_SIZE_DOWN = 1006
 MENU_RESET_POS = 1002
 MENU_EXIT = 1003
+
+MIN_USER_SCALE = 0.65
+MAX_USER_SCALE = 2.00
+SCALE_STEP = 0.15
 
 FO_DELETE = 0x0003
 FOF_SILENT = 0x0004
@@ -148,6 +172,8 @@ user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctyp
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.SetCapture.argtypes = [wintypes.HWND]
 user32.SetCapture.restype = wintypes.HWND
 user32.ReleaseCapture.argtypes = []
@@ -200,6 +226,19 @@ class WNDCLASSEXW(ctypes.Structure):
         ("lpszClassName", wintypes.LPCWSTR),
         ("hIconSm", wintypes.HICON),
     ]
+
+
+class TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTrack", wintypes.HWND),
+        ("dwHoverTime", wintypes.DWORD),
+    ]
+
+
+user32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
+user32.TrackMouseEvent.restype = wintypes.BOOL
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -695,9 +734,7 @@ class HeroAssetLibrary:
 
 
 def pil_to_premult_bgra(image: Image.Image) -> bytes:
-    premult = image.convert("RGBa")
-    r, g, b, a = premult.split()
-    return Image.merge("RGBA", (b, g, r, a)).tobytes()
+    return image.convert("RGBa").tobytes("raw", "BGRa")
 
 
 class LayeredSurface:
@@ -780,7 +817,12 @@ class LayeredSurface:
 
 
 class LayeredBadgeApp:
-    def __init__(self, demo_mode: str | None = None, auto_exit: bool = False) -> None:
+    def __init__(
+        self,
+        demo_mode: str | None = None,
+        auto_exit: bool = False,
+        demo_hero: str | None = None,
+    ) -> None:
         self.demo_mode = demo_mode
         self.auto_exit = auto_exit
         self.library = HeroAssetLibrary()
@@ -790,7 +832,12 @@ class LayeredBadgeApp:
 
         self._poll_state: tuple[str | None, int | None, int] = (None, None, 0)
         self._last_session_token = -1
-        self._session_3d: Path | None = self.library.pick_random_3d()
+        picked_3d: Path | None = None
+        if demo_hero:
+            cand = ANIM_3D_DIR / demo_hero
+            if cand.exists():
+                picked_3d = cand
+        self._session_3d: Path | None = picked_3d or self.library.pick_random_3d()
         self._session_champie: Path | None = self.library.pick_random_champie()
         self._override_random_only = False
 
@@ -801,6 +848,8 @@ class LayeredBadgeApp:
         self._frame_interval_s = 1.0 / 60.0
         self._anim_t0 = 0.0
         self._high_res_timer_on = False
+        self._load_gen = 0
+        self._pending_anim: tuple[int, list[bytes], list[bytes] | None, float] | None = None
 
         # Secondary preview window for side-by-side Red showcase
         self._extra_hwnd = 0
@@ -812,10 +861,10 @@ class LayeredBadgeApp:
         self._visible = False
         self._win_x = 0
         self._win_y = 0
-        self._win_w = 216
-        self._win_h = 158
+        self._win_w = 320
+        self._win_h = 256
         self._last_client_rect: tuple[int, int, int, int] | None = None
-        self._rx_ratio, self._ry_ratio = self._load_position_ratio()
+        self._rx_ratio, self._ry_ratio, self._user_scale = self._load_config()
 
         self._dragging = False
         self._drag_hwnd = 0
@@ -824,30 +873,59 @@ class LayeredBadgeApp:
 
         self._hwnd = 0
         self._surface: LayeredSurface | None = None
+        self._menu_hwnd = 0
+        self._menu_surface: LayeredSurface | None = None
+        self._menu_visible = False
+        self._menu_x = 0
+        self._menu_y = 0
+        self._menu_w = 0
+        self._menu_h = 0
+        self._menu_hits: list[tuple[int, int, int, int, int]] = []
+        self._menu_states: dict[int, bytes] = {}
+        self._menu_hover_cmd = -1
+        self._menu_armed = False
+        self._menu_prev_btn_down = False
+        self._menu_tracking_leave = False
         self._wndproc = WNDPROCTYPE(self._handle_msg)
         self._class_name = f"LolSide3DWnd_{id(self)}"
         self._hinstance = kernel32.GetModuleHandleW(None)
 
-    def _load_position_ratio(self) -> tuple[float, float]:
+    def _load_config(self) -> tuple[float, float, float]:
+        rx, ry, sc = DEFAULT_REL_X_RATIO, DEFAULT_REL_Y_RATIO, 1.0
         try:
             if CONFIG_PATH.exists():
                 data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
                 if "rx_ratio" in data and "ry_ratio" in data:
                     rx = max(0.0, min(0.90, float(data["rx_ratio"])))
                     ry = max(0.0, min(0.86, float(data["ry_ratio"])))
-                    return rx, ry
+                if "scale" in data:
+                    sc = max(MIN_USER_SCALE, min(MAX_USER_SCALE, float(data["scale"])))
         except Exception:
             pass
-        return DEFAULT_REL_X_RATIO, DEFAULT_REL_Y_RATIO
+        return rx, ry, sc
 
-    def _save_position_ratio(self) -> None:
+    def _save_config(self) -> None:
         try:
             CONFIG_PATH.write_text(
-                json.dumps({"rx_ratio": round(self._rx_ratio, 4), "ry_ratio": round(self._ry_ratio, 4)}),
+                json.dumps({
+                    "rx_ratio": round(self._rx_ratio, 4),
+                    "ry_ratio": round(self._ry_ratio, 4),
+                    "scale": round(self._user_scale, 2),
+                }),
                 encoding="utf-8",
             )
         except Exception:
             pass
+
+    def _adjust_scale(self, delta: float) -> None:
+        new_scale = round(max(MIN_USER_SCALE, min(MAX_USER_SCALE, self._user_scale + delta)), 2)
+        if abs(new_scale - self._user_scale) < 1e-4:
+            return
+        self._user_scale = new_scale
+        self._save_config()
+        self._rendered_key = None
+        if self.demo_mode:
+            self._start_demo()
 
     def _create_layered_hwnd(self, title: str, x: int, y: int, w: int, h: int) -> int:
         ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
@@ -895,34 +973,53 @@ class LayeredBadgeApp:
                 pass
             self._high_res_timer_on = False
 
-    def _show_context_menu(self, target_hwnd: int) -> None:
-        menu = user32.CreatePopupMenu()
-        if not menu:
+    def _hide_context_menu(self) -> None:
+        if not self._menu_visible:
             return
-        if len(self.library.local_3d_anims()) > 1 or not self._session_3d:
-            user32.AppendMenuW(menu, MF_STRING, MENU_RANDOM_HERO, "换个英雄")
-        if self._session_3d and self._session_3d.exists():
-            user32.AppendMenuW(menu, MF_STRING, MENU_DELETE_HERO, "删除当前英雄")
-        if not self.demo_mode:
-            user32.AppendMenuW(menu, MF_STRING, MENU_RESET_POS, "重置位置")
-            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        else:
-            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(menu, MF_STRING, MENU_EXIT, "退出")
+        self._menu_visible = False
+        self._menu_hover_cmd = -1
+        self._menu_armed = False
+        self._menu_prev_btn_down = False
+        self._menu_tracking_leave = False
+        if self._menu_hwnd:
+            user32.ShowWindow(self._menu_hwnd, SW_HIDE)
 
-        pt = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
-        cmd = user32.TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            0,
-            target_hwnd,
-            None,
+    def _poll_menu_dismiss(self) -> None:
+        if not self._menu_visible:
+            return
+        if user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
+            self._hide_context_menu()
+            return
+        btn_down = bool(
+            (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+            or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+            or (user32.GetAsyncKeyState(VK_MBUTTON) & 0x8000)
         )
-        user32.DestroyMenu(menu)
+        if not self._menu_armed:
+            if not btn_down:
+                self._menu_armed = True
+                self._menu_prev_btn_down = False
+            return
+        if btn_down and not self._menu_prev_btn_down:
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            pad = 10
+            inside = (
+                (self._menu_x + pad) <= pt.x <= (self._menu_x + self._menu_w - pad)
+                and (self._menu_y + pad) <= pt.y <= (self._menu_y + self._menu_h - pad)
+            )
+            if not inside:
+                self._hide_context_menu()
+                return
+        self._menu_prev_btn_down = btn_down
 
+    def _hit_test_menu(self, lx: int, ly: int) -> int:
+        for x0, y0, x1, y1, cmd_id in self._menu_hits:
+            if x0 <= lx <= x1 and y0 <= ly <= y1:
+                return cmd_id
+        return -1
+
+    def _execute_menu_cmd(self, cmd: int) -> None:
         if cmd == MENU_RANDOM_HERO:
             if self._session_3d:
                 self._session_3d = self.library.pick_random_3d(exclude=self._session_3d)
@@ -940,24 +1037,95 @@ class LayeredBadgeApp:
             self._rendered_key = None
             if self.demo_mode:
                 self._start_demo()
+        elif cmd == MENU_SIZE_UP:
+            self._adjust_scale(SCALE_STEP)
+        elif cmd == MENU_SIZE_DOWN:
+            self._adjust_scale(-SCALE_STEP)
         elif cmd == MENU_RESET_POS:
             self._rx_ratio = DEFAULT_REL_X_RATIO
             self._ry_ratio = DEFAULT_REL_Y_RATIO
-            self._save_position_ratio()
+            self._user_scale = 1.0
+            self._save_config()
+            self._rendered_key = None
+            if self.demo_mode:
+                self._start_demo()
         elif cmd == MENU_EXIT:
             self._quit_now()
 
+    def _show_context_menu(self, _target_hwnd: int) -> None:
+        entries: list[tuple[int, str, bool]] = []
+        if len(self.library.local_3d_anims()) > 1 or not self._session_3d:
+            entries.append((MENU_RANDOM_HERO, "换个英雄", False))
+        if self._session_3d and self._session_3d.exists():
+            entries.append((MENU_DELETE_HERO, "删除当前英雄", True))
+        if entries:
+            entries.append((0, "", False))
+        entries.extend(
+            [
+                (MENU_SIZE_UP, "放大", False),
+                (MENU_SIZE_DOWN, "缩小", False),
+                (MENU_RESET_POS, "重置大小与位置", False),
+                (0, "", False),
+                (MENU_EXIT, "退出", False),
+            ]
+        )
+
+        mw, mh, hits, states = render_hextech_menu_states(entries)
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+
+        vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN) or user32.GetSystemMetrics(0)
+        vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN) or user32.GetSystemMetrics(1)
+        pad = 10
+        mx = pt.x - pad + 4
+        my = pt.y - pad + 4
+        if mx + mw - pad > vx + vw:
+            mx = pt.x - mw + pad - 4
+        if my + mh - pad > vy + vh:
+            my = pt.y - mh + pad - 4
+        mx = max(vx, min(mx, vx + vw - mw))
+        my = max(vy, min(my, vy + vh - mh))
+
+        if not self._menu_hwnd:
+            self._menu_hwnd = self._create_layered_hwnd("LolSideMenu", mx, my, mw, mh)
+            self._menu_surface = LayeredSurface(self._menu_hwnd)
+
+        self._menu_x, self._menu_y = mx, my
+        self._menu_w, self._menu_h = mw, mh
+        self._menu_hits = hits
+        self._menu_states = states
+        self._menu_hover_cmd = -1
+        self._menu_armed = False
+        self._menu_prev_btn_down = True
+        self._menu_tracking_leave = False
+
+        if self._menu_surface:
+            self._menu_surface.present(states[-1], mw, mh, mx, my)
+        user32.SetWindowPos(self._menu_hwnd, HWND_TOPMOST, mx, my, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
+        user32.ShowWindow(self._menu_hwnd, SW_SHOWNOACTIVATE)
+        self._menu_visible = True
+
     def _quit_now(self) -> None:
         self._running = False
+        self._load_gen += 1
+        self._hide_context_menu()
         self._enable_high_res_timer(False)
         if self._hwnd:
             user32.KillTimer(self._hwnd, TIMER_TICK_ID)
+        if self._menu_surface:
+            self._menu_surface.close()
+            self._menu_surface = None
         if self._extra_surface:
             self._extra_surface.close()
             self._extra_surface = None
         if self._surface:
             self._surface.close()
             self._surface = None
+        if self._menu_hwnd:
+            user32.DestroyWindow(self._menu_hwnd)
+            self._menu_hwnd = 0
         if self._extra_hwnd:
             user32.DestroyWindow(self._extra_hwnd)
             self._extra_hwnd = 0
@@ -992,6 +1160,47 @@ class LayeredBadgeApp:
             )
 
     def _handle_msg(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if hwnd == self._menu_hwnd:
+            if msg == WM_SETCURSOR:
+                user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(IDC_HAND)))
+                return 1
+            if msg == WM_MOUSEMOVE:
+                lx = ctypes.c_short(lparam & 0xFFFF).value
+                ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                if not self._menu_tracking_leave:
+                    tme = TRACKMOUSEEVENT(ctypes.sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0)
+                    user32.TrackMouseEvent(ctypes.byref(tme))
+                    self._menu_tracking_leave = True
+                hov = self._hit_test_menu(lx, ly)
+                if hov != self._menu_hover_cmd and self._menu_surface:
+                    self._menu_hover_cmd = hov
+                    bgra = self._menu_states.get(hov) or self._menu_states.get(-1)
+                    if bgra:
+                        self._menu_surface.present(bgra, self._menu_w, self._menu_h, self._menu_x, self._menu_y)
+                return 0
+            if msg == WM_MOUSELEAVE:
+                self._menu_tracking_leave = False
+                if self._menu_hover_cmd != -1 and self._menu_surface:
+                    self._menu_hover_cmd = -1
+                    bgra = self._menu_states.get(-1)
+                    if bgra:
+                        self._menu_surface.present(bgra, self._menu_w, self._menu_h, self._menu_x, self._menu_y)
+                return 0
+            if msg == WM_LBUTTONDOWN:
+                return 0
+            if msg == WM_LBUTTONUP:
+                lx = ctypes.c_short(lparam & 0xFFFF).value
+                ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                cmd = self._hit_test_menu(lx, ly)
+                self._hide_context_menu()
+                if cmd > 0:
+                    self._execute_menu_cmd(cmd)
+                return 0
+            if msg == WM_RBUTTONUP:
+                self._hide_context_menu()
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
         if msg == WM_TIMER:
             if wparam == TIMER_TICK_ID:
                 self._on_tick()
@@ -1000,6 +1209,7 @@ class LayeredBadgeApp:
             user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(IDC_HAND)))
             return 1
         if msg == WM_LBUTTONDOWN and hwnd in (self._hwnd, self._extra_hwnd):
+            self._hide_context_menu()
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             self._dragging = True
@@ -1032,7 +1242,15 @@ class LayeredBadgeApp:
                 ch = max(1, bottom - top)
                 self._rx_ratio = max(0.0, min((self._win_x - left) / cw, 0.90))
                 self._ry_ratio = max(0.0, min((self._win_y - top) / ch, 0.86))
-                self._save_position_ratio()
+                self._save_config()
+            return 0
+        if msg == WM_MOUSEWHEEL:
+            self._hide_context_menu()
+            wheel_delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value
+            if wheel_delta > 0:
+                self._adjust_scale(SCALE_STEP)
+            elif wheel_delta < 0:
+                self._adjust_scale(-SCALE_STEP)
             return 0
         if msg == WM_RBUTTONUP:
             self._show_context_menu(hwnd)
@@ -1050,23 +1268,82 @@ class LayeredBadgeApp:
             if len(self._frames_bgra) > 1:
                 self._enable_high_res_timer(True)
         elif not show and self._visible:
+            self._hide_context_menu()
             user32.ShowWindow(self._hwnd, SW_HIDE)
             self._visible = False
             self._enable_high_res_timer(False)
 
+    def _apply_pending_anim(self) -> None:
+        with self._lock:
+            pending = self._pending_anim
+            self._pending_anim = None
+        if not pending:
+            return
+        gen, primary_bgra, extra_bgra, interval_s = pending
+        if gen != self._load_gen or not primary_bgra:
+            return
+        self._frames_bgra = primary_bgra
+        if extra_bgra is not None:
+            self._extra_frames_bgra = extra_bgra
+        self._frame_interval_s = interval_s
+        self._frame_idx = 0
+        self._anim_t0 = time.perf_counter()
+        if self._visible and self._surface:
+            self._surface.present(
+                self._frames_bgra[0],
+                self._win_w,
+                self._win_h,
+                self._win_x,
+                self._win_y,
+            )
+            if self._extra_surface and self._extra_frames_bgra:
+                self._extra_surface.present(
+                    self._extra_frames_bgra[0],
+                    self._win_w,
+                    self._win_h,
+                    self._extra_x,
+                    self._extra_y,
+                )
+            if len(self._frames_bgra) > 1:
+                self._enable_high_res_timer(True)
+
     def _build_frames(self, side: str, anim_3d: Path | None, champie: Path | None, bw: int, bh: int) -> None:
+        self._load_gen += 1
+        gen = self._load_gen
+        with self._lock:
+            self._pending_anim = None
         if anim_3d and anim_3d.exists():
-            imgs, interval_s = render_3d_bridge_frames(side, anim_3d, bw, bh)
-            self._frames_bgra = [pil_to_premult_bgra(im) for im in imgs]
+            first_bgra, interval_s = render_3d_bridge_first_frame_bgra(side, anim_3d, bw, bh)
+            self._frames_bgra = [first_bgra]
             self._frame_interval_s = interval_s
+            self._frame_idx = 0
+            self._anim_t0 = time.perf_counter()
+
+            def _loader() -> None:
+                res = render_3d_bridge_all_frames_bgra(
+                    side,
+                    anim_3d,
+                    bw,
+                    bh,
+                    cancel_check=lambda: (not self._running) or (self._load_gen != gen),
+                )
+                if res is None:
+                    return
+                frames_bgra, iv = res
+                with self._lock:
+                    if self._load_gen == gen and self._running:
+                        self._pending_anim = (gen, frames_bgra, None, iv)
+
+            threading.Thread(target=_loader, daemon=True).start()
         else:
             img = render_bridge_badge(side, champie, bw, bh)
             self._frames_bgra = [pil_to_premult_bgra(img)]
             self._frame_interval_s = 0.1
-        self._frame_idx = 0
-        self._anim_t0 = time.perf_counter()
+            self._frame_idx = 0
+            self._anim_t0 = time.perf_counter()
 
     def _on_tick(self) -> None:
+        self._apply_pending_anim()
         with self._lock:
             should_quit = self._should_quit
             side, champ_id, session_token = self._poll_state
@@ -1077,7 +1354,8 @@ class LayeredBadgeApp:
 
         if not side:
             self._set_visible(False)
-            if self._frames_bgra:
+            if self._frames_bgra or self._rendered_key is not None:
+                self._load_gen += 1
                 self._frames_bgra.clear()
                 self._rendered_key = None
             return
@@ -1106,8 +1384,8 @@ class LayeredBadgeApp:
         left, top, right, bottom = rect
         cw = right - left
         ch = bottom - top
-        bw = max(124, int(round(cw * 154 / 1280)))
-        bh = max(96, int(round(bw * 0.78)))
+        bw = max(168, int(round(cw * 226 / 1280 * self._user_scale)))
+        bh = max(134, int(round(bw * 0.80)))
 
         if not self._dragging:
             rx = max(0, min(int(round(cw * self._rx_ratio)), cw - bw))
@@ -1144,7 +1422,8 @@ class LayeredBadgeApp:
         champie = self._session_champie
         sw = user32.GetSystemMetrics(0)
         sh = user32.GetSystemMetrics(1)
-        bw, bh = 228, 166
+        bw = max(180, int(round(320 * self._user_scale)))
+        bh = max(144, int(round(bw * 0.80)))
 
         if self.demo_mode in ("preview", "3d"):
             gap = 40
@@ -1160,21 +1439,49 @@ class LayeredBadgeApp:
                 rx, ry = self._extra_x, self._extra_y
 
             self._win_w, self._win_h = bw, bh
-
-            self._build_frames("blue", anim_3d, champie, bw, bh)
-            if self._surface and self._frames_bgra:
-                self._surface.present(self._frames_bgra[0], bw, bh, bx, by)
-            user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
+            self._load_gen += 1
+            gen = self._load_gen
+            with self._lock:
+                self._pending_anim = None
 
             if not self._extra_hwnd:
                 self._extra_hwnd = self._create_layered_hwnd("LolSide3DRed", rx, ry, bw, bh)
                 self._extra_surface = LayeredSurface(self._extra_hwnd)
+
             if anim_3d and anim_3d.exists():
-                red_imgs, _ = render_3d_bridge_frames("red", anim_3d, bw, bh)
-                self._extra_frames_bgra = [pil_to_premult_bgra(im) for im in red_imgs]
+                b0, iv = render_3d_bridge_first_frame_bgra("blue", anim_3d, bw, bh)
+                r0, _ = render_3d_bridge_first_frame_bgra("red", anim_3d, bw, bh)
+                self._frames_bgra = [b0]
+                self._extra_frames_bgra = [r0]
+                self._frame_interval_s = iv
+                self._frame_idx = 0
+                self._anim_t0 = time.perf_counter()
+
+                def _dual_loader() -> None:
+                    res = render_3d_bridge_dual_frames_bgra(
+                        anim_3d,
+                        bw,
+                        bh,
+                        cancel_check=lambda: (not self._running) or (self._load_gen != gen),
+                    )
+                    if res is None:
+                        return
+                    b_list, r_list, iv_all = res
+                    with self._lock:
+                        if self._load_gen == gen and self._running:
+                            self._pending_anim = (gen, b_list, r_list, iv_all)
+
+                threading.Thread(target=_dual_loader, daemon=True).start()
             else:
+                blue_im = render_bridge_badge("blue", champie, bw, bh)
                 red_im = render_bridge_badge("red", champie, bw, bh)
+                self._frames_bgra = [pil_to_premult_bgra(blue_im)]
                 self._extra_frames_bgra = [pil_to_premult_bgra(red_im)]
+                self._frame_interval_s = 0.1
+
+            if self._surface and self._frames_bgra:
+                self._surface.present(self._frames_bgra[0], bw, bh, bx, by)
+            user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
             if self._extra_surface and self._extra_frames_bgra:
                 self._extra_surface.present(self._extra_frames_bgra[0], bw, bh, rx, ry)
             user32.ShowWindow(self._extra_hwnd, SW_SHOWNOACTIVATE)
@@ -1278,6 +1585,11 @@ class LayeredBadgeApp:
                 if not self._running:
                     break
 
+                if self._pending_anim is not None:
+                    self._apply_pending_anim()
+                if self._menu_visible:
+                    self._poll_menu_dismiss()
+
                 if self._visible and len(self._frames_bgra) > 1:
                     now = time.perf_counter()
                     self._present_frame_at(now)
@@ -1290,7 +1602,8 @@ class LayeredBadgeApp:
                     elif rem_s > 0:
                         time.sleep(0)
                 else:
-                    user32.MsgWaitForMultipleObjects(0, None, False, 140, QS_ALLINPUT)
+                    wait_idle = 16 if self._menu_visible else 140
+                    user32.MsgWaitForMultipleObjects(0, None, False, wait_idle, QS_ALLINPUT)
         finally:
             self._enable_high_res_timer(False)
 
@@ -1298,12 +1611,15 @@ class LayeredBadgeApp:
 def main() -> None:
     enable_dpi_awareness()
     demo = None
+    demo_hero = None
     relaunch = False
     launch_lol = False
     auto_exit = False
     for arg in sys.argv[1:]:
         if arg.startswith("--demo="):
             demo = arg.split("=", 1)[1].strip()
+        elif arg.startswith("--hero="):
+            demo_hero = arg.split("=", 1)[1].strip()
         elif arg == "--relaunch":
             relaunch = True
         elif arg == "--launch-lol":
@@ -1322,7 +1638,7 @@ def main() -> None:
         time.sleep(0.4)
     if not acquire_single_instance(allow_multiple=bool(demo)):
         return
-    app = LayeredBadgeApp(demo_mode=demo, auto_exit=auto_exit)
+    app = LayeredBadgeApp(demo_mode=demo, auto_exit=auto_exit, demo_hero=demo_hero)
     app.run()
 
 

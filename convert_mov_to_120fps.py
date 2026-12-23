@@ -11,7 +11,7 @@ import imageio_ffmpeg
 from PIL import Image
 
 
-def convert_one(mov_path: Path, out_webp: Path, target_size: int = 220) -> dict:
+def convert_one(mov_path: Path, out_webp: Path, target_size: int = 440) -> dict:
     t0 = time.perf_counter()
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -61,10 +61,13 @@ def convert_one(mov_path: Path, out_webp: Path, target_size: int = 220) -> dict:
         sy0 = int(round(by1 - side * 0.85))
         sy0 = max(0, min(h0 - side, sy0))
 
+        # Preserve native ProRes resolution up to target_size (never wastefully downscale to tiny 220px)
+        out_size = min(side, target_size)
+
         # Step 2: Dual-channel synchronized optical-flow 120fps interpolation (RGB + Alpha -> alphamerge)
         vf = (
             f"[0:v]crop={side}:{side}:{sx0}:{sy0},"
-            f"scale={target_size}:{target_size}:flags=lanczos,format=rgba,split=2[c][a];"
+            f"scale={out_size}:{out_size}:flags=lanczos,format=rgba,split=2[c][a];"
             f"[c]format=rgb24,minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1[c120];"
             f"[a]alphaextract,minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1[a120];"
             f"[c120][a120]alphamerge,format=rgba[out]"
@@ -91,7 +94,7 @@ def convert_one(mov_path: Path, out_webp: Path, target_size: int = 220) -> dict:
             duration=8,  # exact 120.0 fps
             loop=0,
             lossless=False,
-            quality=86,
+            quality=92,
             method=4,
         )
         tmp_webp.replace(out_webp)
@@ -108,7 +111,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("mov", help="Input transparent ProRes .mov path")
     parser.add_argument("out", help="Output 120fps animated .webp path")
-    parser.add_argument("--size", type=int, default=220)
+    parser.add_argument("--size", type=int, default=440)
     args = parser.parse_args()
     info = convert_one(Path(args.mov), Path(args.out), target_size=args.size)
     print(info)

@@ -71,18 +71,22 @@ pip install -r requirements.txt
 python lol_side.pyw --demo=3d
 ```
 
-* **右键菜单**：支持「换个英雄」「删除当前英雄（移入 Windows 回收站，可随时还原）」「重置位置」「退出」。
+* **交互与菜单**：
+  * **鼠标滚轮**或右键「放大 / 缩小」可自由缩放尺寸（自动记忆大小与相对位置）；
+  * **自绘非阻塞海克斯右键菜单**：弹出菜单时 120fps 动画不停顿，点击菜单外任意区域或按 `Esc` 立即消失且不拦截外部点击，支持「换个英雄」「删除当前英雄（移入回收站）」「放大」「缩小」「重置大小与位置」「退出」。
+* **流式秒出加载**：支持 440×440 高清长动画首帧秒出，后台多线程流式解码其余帧，不冻结窗口、不产生高内存尖峰。
 
-### 自定义角色素材（本仓库不含任何版权素材）
+### 自定义素材（本仓库不含任何版权素材）
 
 > 本仓库**不包含任何游戏官方图片、图标或 3D 模型素材**。未放入素材时，战桥版自带纯代码绘制的海克斯蓝/红水晶微缩战桥，开箱即用。
 
-如需在战桥底座上显示你自己的透明动态角色或头像，直接放到本地目录即可（每局选人自动随机轮换）：
+如需自定义角色或战桥外观，直接放到本地目录即可（每局选人自动随机轮换角色）：
 
-* 透明动态图（`.webp` / `.gif`）→ 放入 `assets/3d/`
+* 透明动态角色（`.webp` / `.gif`）→ 放入 `assets/3d/`
 * 静态头像（`.png` / `.jpg` / `.webp`）→ 放入 `assets/champies/`
+* 可选自定义透明战桥底图 → 放入 `assets/stage/bridge_blue.png` 与 `assets/stage/bridge_red.png`
 
-如果你手头有透明背景 `.mov`（ProRes 4444 等带 Alpha 通道的源视频），可用自带脚本一键裁切并双通道光流插帧为 120fps 透明 WebP：
+如果你手头有透明背景 `.mov`（ProRes 4444 等带 Alpha 通道的源视频），可用自带脚本一键裁切并双通道光流插帧为 440×440 120fps 透明 WebP：
 
 ```powershell
 python convert_mov_to_120fps.py input.mov assets/3d/my_character.webp
@@ -90,13 +94,21 @@ python convert_mov_to_120fps.py input.mov assets/3d/my_character.webp
 
 ---
 
+## 附带小工具：红蓝方历史胜率统计（零依赖）
+
+登录英雄联盟客户端后，双击根目录 `统计红蓝方胜率.bat`（或运行 `python stats_side_winrate.py`），即可只读拉取近期历史对局并按模式与常用英雄输出**蓝方 vs 红方胜率与 KDA 对比**（优先走 SGP 分页接口突破本地 20 场上限，不可用时自动回退本地 LCU）。
+
+---
+
 ## 目录结构
 
 ```text
 lol-side-indicator/
-├── lol_side.pyw                        # 战桥动画版主程序（120fps 分层透明窗口）
-├── badge_renderer.py                   # 战桥渲染器 + 自动脚底对齐 + 特效柔边
-├── convert_mov_to_120fps.py            # 本地透明 .mov 转 120fps WebP 辅助脚本
+├── lol_side.pyw                        # 战桥动画版主程序（120fps 流式加载 + 非阻塞海克斯菜单）
+├── badge_renderer.py                   # 战桥渲染器 + 自动脚底对齐 + 菜单绘制
+├── convert_mov_to_120fps.py            # 本地透明 .mov 转 440px 120fps WebP 辅助脚本
+├── stats_side_winrate.py               # 红蓝方历史胜率统计（零依赖只读脚本）
+├── 统计红蓝方胜率.bat
 ├── setup_trigger.ps1                   # Windows 原生事件触发安装/卸载（双版本通用）
 ├── 启动红蓝方提示.bat
 ├── 安装自动触发（WeGame可用）.bat
